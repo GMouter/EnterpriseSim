@@ -807,26 +807,48 @@ def receive_inventory(
     effective_date: date, idempotency_key: str, reason: str,
 ) -> int:
     with session.begin():
-        run, item = _get_context(session, run_key, item_code, facility_id, effective_date)
-        quantity = _quantity(item, quantity)
-        unit_cost = _unit_cost(unit_cost_gbp)
-        if unit_cost <= 0 or not reason or not idempotency_key:
-            raise ValueError("receipt requires positive unit cost, idempotency key and reason")
+        return receive_inventory_in_transaction(
+            session, run_key, item_code, facility_id, location_code, quantity, unit_cost_gbp,
+            effective_date, idempotency_key, reason,
+        )
+
+
+def receive_inventory_in_transaction(
+    session: Session, run_key: str, item_code: str, facility_id: int,
+    location_code: str, quantity: Decimal, unit_cost_gbp: Decimal,
+    effective_date: date, idempotency_key: str, reason: str,
+    carrying_value_gbp: Decimal | None = None,
+) -> int:
+    """Post a receipt into an existing caller-owned transaction."""
+    if not session.in_transaction():
+        raise ValueError("transactional inventory receipt requires an active transaction")
+    run, item = _get_context(session, run_key, item_code, facility_id, effective_date)
+    quantity = _quantity(item, quantity)
+    unit_cost = _unit_cost(unit_cost_gbp)
+    if (unit_cost <= 0 and carrying_value_gbp is None) or not reason or not idempotency_key:
+        raise ValueError("receipt requires positive unit cost, idempotency key and reason")
+    if carrying_value_gbp is not None:
+        if not isinstance(carrying_value_gbp, Decimal) or not carrying_value_gbp.is_finite() \
+                or carrying_value_gbp < 0:
+            raise ValueError("explicit receipt carrying value must be a non-negative finite Decimal")
+        amount = _money(carrying_value_gbp)
+        unit_cost = _unit_cost(amount / quantity)
+    else:
         amount = _money(quantity * unit_cost)
-        location = _get_location(session, run, facility_id, location_code)
-        expected = {
-            "item_id": item.id, "facility_id": facility_id, "movement_type": "receipt",
-            "effective_date": effective_date, "quantity": quantity, "carrying_value": amount,
-            "from_location_id": None, "to_location_id": location.id, "reason": reason,
-        }
-        existing = _existing_movement(session, run, idempotency_key, expected)
-        if existing is not None:
-            return existing.id
-        _check_chronology(session, run, effective_date)
-        return _write_movement(
-            session, run, item, facility_id, "receipt", effective_date, idempotency_key,
-            quantity, quantity, amount, amount, unit_cost, None, location, reason,
-        ).id
+    location = _get_location(session, run, facility_id, location_code)
+    expected = {
+        "item_id": item.id, "facility_id": facility_id, "movement_type": "receipt",
+        "effective_date": effective_date, "quantity": quantity, "carrying_value": amount,
+        "from_location_id": None, "to_location_id": location.id, "reason": reason,
+    }
+    existing = _existing_movement(session, run, idempotency_key, expected)
+    if existing is not None:
+        return existing.id
+    _check_chronology(session, run, effective_date)
+    return _write_movement(
+        session, run, item, facility_id, "receipt", effective_date, idempotency_key,
+        quantity, quantity, amount, amount, unit_cost, None, location, reason,
+    ).id
 
 
 def issue_inventory(

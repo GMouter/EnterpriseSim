@@ -63,3 +63,12 @@ The inventory foundation provides a synthetic 2021 snapshot and controlled
 movement APIs, not continuous stock continuity into 2026. See
 [inventory](inventory.md) for allocation provenance, WIP limitations,
 weighted-average rules, as-of semantics and reproduction commands.
+
+Procurement composes with the inventory service at a caller-owned transaction
+boundary: a goods receipt and its inventory movement either both persist or
+both roll back. Procurement runs are bound to an economic run and a separate,
+empty operational inventory run; supplier profiles, requisitions, selections,
+purchase orders, cancellation events, receipts, and inventory postings remain
+run-scoped/auditable. Receipt carrying values are not journaled. See
+[procurement](procurement.md) for pricing, FX, ownership, synthetic outcomes,
+and lifecycle limitations.

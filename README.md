@@ -147,6 +147,39 @@ reservations and as-of reports. Opening stock is not available to 2026
 commercial runs; no intervening procurement/production history, production
 execution, fulfilment or inventory journals are simulated.
 
+The [procurement foundation](docs/procurement.md) adds versioned synthetic
+supplier-material profiles, economic-index-adjusted price snapshots,
+run-scoped requisitions and purchase orders, deterministic delivery and quality
+outcomes, and atomic receipts into isolated operational inventory runs. It
+does not reuse 2021 opening stock for 2026 or create supplier invoices,
+accounts payable, cash flows, or accounting journals.
+
+After initializing and seeding the company, manufacturing and inventory
+masters, then create a 2026 economic run and the matched Q1 policy comparison.
+The inventory seeding step creates the canonical 2021 opening ledger but the
+procurement demo creates separate empty inventory branches and never assumes
+that opening stock survived to 2026.
+
+```powershell
+enterprisesim init-db
+enterprisesim seed
+enterprisesim seed-manufacturing
+enterprisesim activate-manufacturing --design hybrid
+enterprisesim seed-opening-inventory
+enterprisesim validate-procurement-config
+enterprisesim seed-supplier-profiles
+enterprisesim simulate-economics --scenario baseline --run procurement-economics --seed 3502026
+enterprisesim run-procurement-demo --economic-run procurement-economics --run-prefix procurement-q1
+enterprisesim compare-procurement-strategies --runs procurement-q1-cost-focused procurement-q1-balanced procurement-q1-resilience-focused --as-of 2026-03-31
+enterprisesim procurement-report --run procurement-q1-balanced --as-of 2026-03-31
+enterprisesim export-procurement --run procurement-q1-balanced --as-of 2026-03-31 --output procurement-q1.csv
+```
+
+Procurement setup requires company and supplier/material masters, an activated
+manufacturing configuration, and an initialized inventory master. See
+[procurement assumptions and commands](docs/procurement.md) for all lifecycle
+commands, point-in-time pricing rules, and interpretation limits.
+
 After seeding company and manufacturing masters and explicitly activating a
 manufacturing revision, reproduce the opening inventory subledger and reports:
 

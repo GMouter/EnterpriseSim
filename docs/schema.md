@@ -71,3 +71,15 @@ through the service boundary. The canonical 2021 run is isolated from empty
 operational/demonstration runs and does not update journal lines. See
 [inventory](inventory.md) for the allocation method, temporal boundary,
 control reconciliation and movement semantics.
+
+Phase 3C.2 adds `supplier_commercial_profiles` and
+`supplier_volume_discounts`, plus `procurement_runs`,
+`purchase_requisitions`, `supplier_selections`, `purchase_orders`,
+`purchase_order_lines`, `purchase_order_line_events`, `goods_receipts`, and
+`inventory_receipt_postings`. Procurement runs reference an economic run and a
+dedicated inventory run. Supplier price inputs and policy configuration are
+versioned/snapshotted; requisitions, selections, PO lifecycle events, delivery
+outcomes, and receipt-to-inventory links are retained for as-of reports.
+Goods-receipt inventory movements are separate from accounting journal lines.
+See [procurement](procurement.md) for temporal, valuation, and source-document
+semantics.

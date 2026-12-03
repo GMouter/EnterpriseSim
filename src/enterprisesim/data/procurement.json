@@ -1,0 +1,38 @@
+{
+  "version": "procurement-synthetic-v1",
+  "random_seed": 3502026,
+  "reference_price_date": "2021-01-01",
+  "price_index_base": 100,
+  "minimum_supplier_price_factor": 0.94,
+  "maximum_supplier_price_factor": 1.12,
+  "supplier_price_adjustment_min": -0.035,
+  "supplier_price_adjustment_max": 0.045,
+  "max_lead_variability_days": 6,
+  "capacity_multiplier_min": 65,
+  "capacity_multiplier_max": 220,
+  "freight_fraction_min": 0.012,
+  "freight_fraction_max": 0.055,
+  "selection_policies": {
+    "cost-focused": {
+      "landed_cost": 0.55,
+      "lead_time": 0.10,
+      "delivery_reliability": 0.10,
+      "quality_performance": 0.10,
+      "diversification": 0.15
+    },
+    "balanced": {
+      "landed_cost": 0.30,
+      "lead_time": 0.20,
+      "delivery_reliability": 0.20,
+      "quality_performance": 0.20,
+      "diversification": 0.10
+    },
+    "resilience-focused": {
+      "landed_cost": 0.12,
+      "lead_time": 0.18,
+      "delivery_reliability": 0.25,
+      "quality_performance": 0.20,
+      "diversification": 0.25
+    }
+  }
+}

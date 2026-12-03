@@ -35,7 +35,7 @@ from enterprisesim.commercial.demand_reports import export_requests, paired_ense
 from enterprisesim.commercial.event_config import InjectedCommercialEvent, load_commercial_event_config
 from enterprisesim.commercial.events import customer_state_report, event_rows
 from enterprisesim.commercial.event_reports import compare_event_scenarios, export_events
-from enterprisesim.inventory.service import OPENING_RUN_KEY, seed_opening_inventory
+from enterprisesim.inventory.service import OPENING_RUN_KEY, create_inventory_run, seed_opening_inventory
 from enterprisesim.inventory.reports import (
     export_inventory,
     inventory_balance_report,
@@ -43,6 +43,26 @@ from enterprisesim.inventory.reports import (
     inventory_valuation_report,
     inventory_wip_report,
     reconcile_opening_inventory,
+)
+from enterprisesim.procurement.config import load_procurement_config
+from enterprisesim.procurement.service import (
+    cancel_purchase_order_line,
+    create_demonstration_requisitions,
+    create_procurement_run,
+    create_requisition,
+    generate_purchase_orders,
+    process_goods_receipts,
+    run_procurement_demonstration,
+    seed_supplier_commercial_profiles,
+    select_suppliers,
+    simulate_deliveries,
+)
+from enterprisesim.procurement.reports import (
+    compare_procurement_strategies,
+    export_procurement,
+    procurement_snapshot,
+    supplier_performance_report,
+    supplier_profile_report,
 )
 from enterprisesim.commercial.pricing_config import PricingConfig, load_pricing_config
 from enterprisesim.commercial.pricing import run_pricing
@@ -347,6 +367,73 @@ def main(argv: list[str] | None = None) -> int:
     inventory_export.add_argument("--run", default=OPENING_RUN_KEY)
     inventory_export.add_argument("--as-of", type=date.fromisoformat, required=True)
     inventory_export.add_argument("--output", required=True)
+    inventory_run = sub.add_parser("create-inventory-run")
+    inventory_run.add_argument("--run", required=True)
+    inventory_run.add_argument("--start", type=date.fromisoformat, required=True)
+    inventory_run.add_argument("--end", type=date.fromisoformat)
+    inventory_run.add_argument("--run-type", choices=["operational", "demonstration"], default="demonstration")
+    procurement_config = sub.add_parser("validate-procurement-config")
+    procurement_config.add_argument("--procurement-config")
+    profile_seed = sub.add_parser("seed-supplier-profiles")
+    profile_seed.add_argument("--procurement-config")
+    profile_report = sub.add_parser("supplier-profile-report")
+    profile_report.add_argument("--procurement-config")
+    procurement_run = sub.add_parser("create-procurement-run")
+    procurement_run.add_argument("--run", required=True)
+    procurement_run.add_argument("--inventory-run", required=True)
+    procurement_run.add_argument("--economic-run", required=True)
+    procurement_run.add_argument("--strategy", choices=["cost-focused", "balanced", "resilience-focused"], required=True)
+    procurement_run.add_argument("--start", type=date.fromisoformat, required=True)
+    procurement_run.add_argument("--end", type=date.fromisoformat)
+    procurement_run.add_argument("--seed", type=int, default=3502026)
+    procurement_run.add_argument("--procurement-config")
+    requisition = sub.add_parser("create-procurement-requisition")
+    requisition.add_argument("--run", required=True)
+    requisition.add_argument("--reference", required=True)
+    requisition.add_argument("--request-date", type=date.fromisoformat, required=True)
+    requisition.add_argument("--required-date", type=date.fromisoformat, required=True)
+    requisition.add_argument("--facility-id", type=int, required=True)
+    requisition.add_argument("--item-code", required=True)
+    requisition.add_argument("--quantity", type=Decimal, required=True)
+    requisition.add_argument("--priority", choices=["low", "normal", "high", "critical"], default="normal")
+    requisition.add_argument("--reason", required=True)
+    requisition.add_argument("--originating-reference")
+    for command_name in ("create-demonstration-requisitions", "select-procurement-suppliers",
+                         "generate-purchase-orders"):
+        command_parser = sub.add_parser(command_name)
+        command_parser.add_argument("--run", required=True)
+        if command_name == "select-procurement-suppliers":
+            command_parser.add_argument("--procurement-config")
+            command_parser.add_argument("--override", action="append", default=[],
+                                        metavar="REQUISITION:SUPPLIER:REASON")
+    cancel_po = sub.add_parser("cancel-purchase-order-line")
+    cancel_po.add_argument("--run", required=True)
+    cancel_po.add_argument("--line", required=True)
+    cancel_po.add_argument("--quantity", type=Decimal, required=True)
+    cancel_po.add_argument("--date", type=date.fromisoformat, required=True)
+    cancel_po.add_argument("--idempotency-key", required=True)
+    cancel_po.add_argument("--reason", required=True)
+    for command_name in ("simulate-procurement-deliveries", "process-procurement-receipts"):
+        command_parser = sub.add_parser(command_name)
+        command_parser.add_argument("--run", required=True)
+        command_parser.add_argument("--through", type=date.fromisoformat, required=True)
+    procurement_report = sub.add_parser("procurement-report")
+    procurement_report.add_argument("--run", required=True)
+    procurement_report.add_argument("--as-of", type=date.fromisoformat, required=True)
+    procurement_performance = sub.add_parser("supplier-performance-report")
+    procurement_performance.add_argument("--run", required=True)
+    procurement_performance.add_argument("--as-of", type=date.fromisoformat, required=True)
+    procurement_compare = sub.add_parser("compare-procurement-strategies")
+    procurement_compare.add_argument("--runs", nargs="+", required=True)
+    procurement_compare.add_argument("--as-of", type=date.fromisoformat, required=True)
+    procurement_export = sub.add_parser("export-procurement")
+    procurement_export.add_argument("--run", required=True)
+    procurement_export.add_argument("--as-of", type=date.fromisoformat, required=True)
+    procurement_export.add_argument("--output", required=True)
+    procurement_demo = sub.add_parser("run-procurement-demo")
+    procurement_demo.add_argument("--economic-run", required=True)
+    procurement_demo.add_argument("--run-prefix", default="procurement-demo")
+    procurement_demo.add_argument("--procurement-config")
     args = parser.parse_args(argv)
     try:
         if args.command == "init-db":
@@ -374,6 +461,87 @@ def main(argv: list[str] | None = None) -> int:
             config = load_commercial_event_config(args.event_config)
             print(f"Commercial event configuration valid: {config.version}")
             return 0
+        if args.command == "validate-procurement-config":
+            config = load_procurement_config(args.procurement_config)
+            print(f"Procurement configuration valid: {config.version}")
+            return 0
+        procurement_commands = {
+            "create-inventory-run", "seed-supplier-profiles", "supplier-profile-report", "create-procurement-run",
+            "create-procurement-requisition", "create-demonstration-requisitions",
+            "select-procurement-suppliers", "generate-purchase-orders",
+            "cancel-purchase-order-line", "simulate-procurement-deliveries",
+            "process-procurement-receipts", "procurement-report", "supplier-performance-report",
+            "compare-procurement-strategies", "export-procurement", "run-procurement-demo",
+        }
+        if args.command in procurement_commands:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    procurement_config = load_procurement_config(
+                        getattr(args, "procurement_config", None)
+                    )
+                    if args.command == "seed-supplier-profiles":
+                        result = seed_supplier_commercial_profiles(session, load_config(args.config).name,
+                                                                   procurement_config)
+                    elif args.command == "create-inventory-run":
+                        result = {"inventory_run_id": create_inventory_run(
+                            session, load_config(args.config).name, args.run, args.start,
+                            args.run_type, args.end,
+                        )}
+                    elif args.command == "supplier-profile-report":
+                        result = supplier_profile_report(session, load_config(args.config).name)
+                    elif args.command == "create-procurement-run":
+                        result = create_procurement_run(
+                            session, load_config(args.config).name, args.run, args.inventory_run,
+                            args.economic_run, args.strategy, args.start, args.end, args.seed,
+                            procurement_config,
+                        )
+                    elif args.command == "create-procurement-requisition":
+                        result = {"requisition_id": create_requisition(
+                            session, args.run, args.reference, args.request_date, args.required_date,
+                            args.facility_id, args.item_code, args.quantity, args.priority, args.reason,
+                            args.originating_reference,
+                        )}
+                    elif args.command == "create-demonstration-requisitions":
+                        result = create_demonstration_requisitions(session, args.run)
+                    elif args.command == "select-procurement-suppliers":
+                        overrides = {}
+                        for item in args.override:
+                            parts = item.split(":", 2)
+                            if len(parts) != 3 or not all(parts):
+                                raise ValueError("override must be REQUISITION:SUPPLIER:REASON")
+                            overrides[parts[0]] = (parts[1], parts[2])
+                        result = select_suppliers(session, args.run, procurement_config, overrides)
+                    elif args.command == "generate-purchase-orders":
+                        result = generate_purchase_orders(session, args.run)
+                    elif args.command == "cancel-purchase-order-line":
+                        result = {"event_id": cancel_purchase_order_line(
+                            session, args.run, args.line, args.quantity, args.date,
+                            args.idempotency_key, args.reason,
+                        )}
+                    elif args.command == "simulate-procurement-deliveries":
+                        result = simulate_deliveries(session, args.run, args.through)
+                    elif args.command == "process-procurement-receipts":
+                        result = process_goods_receipts(session, args.run, args.through)
+                    elif args.command == "procurement-report":
+                        result = procurement_snapshot(session, args.run, args.as_of)
+                    elif args.command == "supplier-performance-report":
+                        result = supplier_performance_report(session, args.run, args.as_of)
+                    elif args.command == "compare-procurement-strategies":
+                        result = compare_procurement_strategies(session, args.runs, args.as_of)
+                    elif args.command == "export-procurement":
+                        count = export_procurement(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} procurement orders to {args.output}.")
+                        return 0
+                    else:
+                        result = run_procurement_demonstration(
+                            session, load_config(args.config).name, args.economic_run,
+                            args.run_prefix, procurement_config,
+                        )
+                    print(json.dumps(result, indent=2, default=str, allow_nan=False))
+                    return 0
+            finally:
+                engine.dispose()
         event_report_commands = {
             "customer-state-report", "commercial-events", "export-commercial-events",
             "compare-commercial-events",

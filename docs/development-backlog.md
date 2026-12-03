@@ -1,6 +1,6 @@
 # Development backlog and known limitations
 
-This document records known limitations and deferred work after Phase 3C.1.
+This document records known limitations and deferred work after Phase 3C.2.
 It is a planning aid, not a commitment to implement every item in the listed
 order.
 
@@ -10,8 +10,9 @@ The application currently models synthetic economic conditions, customer
 demand, indicative pricing, quotation conversion, accepted-quotation sales
 orders, order backlog, run-scoped credit decisions against synthetic exposure
 snapshots, dated run-scoped commercial events/customer-state projections, and
-a synthetic 2021 inventory opening subledger with isolated movement services.
-It does not yet model production execution, fulfilment, dispatch, invoices,
+a synthetic 2021 inventory opening subledger, and run-scoped supplier
+procurement with isolated physical-receipt services. It does not yet model
+production execution, fulfilment, dispatch, supplier invoices,
 revenue recognition, operational accounting or financial statements driven by
 simulated commercial activity.
 
@@ -40,6 +41,19 @@ accounting results.
   rules, cost adjustments and reservation-to-issue lifecycle against
   operational workflows. The current weighted-average implementation is a
   movement foundation, not a complete cost accounting model.
+- **Supplier and purchasing calibration:** synthetic supplier commercial
+  profiles, price adjustments, capacity, reliability, quality, freight and
+  policy weights are illustrative. Replace them with effective-dated,
+  authorized supplier data and calibrated outcome models before operational
+  use.
+- **Procurement-to-accounting interface:** define legal title transfer,
+  valuation, VAT/duties, invoice matching, accruals and accounts-payable
+  treatment before adding supplier invoices or journals. Current receipts are
+  an explicitly synthetic physical-receipt valuation convention only.
+- **Procurement continuity:** connect requisitions to continuous material
+  planning and production consumption before using received stock to support
+  manufacturing or customer fulfillment. The Q1 procurement demonstration is
+  isolated and does not continue the opening 2021 subledger.
 - **Order fulfilment:** record partial and complete fulfilment, actual
   delivery dates, cancellations and amendments with auditable event histories.
   The current order foundation deliberately generates no fulfilment events.
@@ -98,3 +112,8 @@ legacy-unallocated WIP batches, weighted-average movement/reservation
 services, and dated inventory reports. Final verification results for this
 phase are recorded in the completion summary and should be refreshed whenever
 the schema or inventory behavior changes.
+
+Phase 3C.2 adds supplier commercial profiles and discounts, purchasing runs,
+requisitions and selection, purchase orders and events, deterministic delivery
+simulation, and atomic inventory receipts. Verification of this phase must be
+rerun for the final revision; no prior baseline result applies to later edits.
