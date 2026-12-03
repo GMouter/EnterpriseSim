@@ -1,0 +1,8 @@
+{
+  "version": "2026-11-25.1-hybrid-cost-1",
+  "variable_machine_gbp_per_hour": "8.00",
+  "fixed_manufacturing_overhead_excluding_payroll_gbp": "1200000.00",
+  "annual_manufacturing_depreciation_gbp": "600000.00",
+  "other_selling_admin_gbp": "2000000.00",
+  "normal_capacity_fraction": "1.0"
+}

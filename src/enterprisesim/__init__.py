@@ -1,0 +1,2 @@
+"""Meridian Industrial Systems foundation."""
+

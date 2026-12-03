@@ -1,0 +1,53 @@
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+htmlcov/
+
+# Local environment and credentials (keep the documented template)
+.env
+.env.*
+!.env.example
+
+# Local databases and SQLite sidecars
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Generated simulation exports and runtime output
+/output/
+/outputs/
+/simulation-output/
+/simulation-outputs/
+/simulation_output/
+/simulation_outputs/
+/reports/generated/
+*.log
+*.tmp
+
+# Build and packaging artifacts
+build/
+dist/
+pip-wheel-metadata/
+
+# IDE and operating-system temporary files
+.idea/
+.vs/
+.vscode/*.log
+.vscode/.ropeproject/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

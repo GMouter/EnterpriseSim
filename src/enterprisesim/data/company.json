@@ -1,0 +1,34 @@
+{
+  "name": "Meridian Industrial Systems Ltd",
+  "headquarters": "North East England, UK",
+  "industry": "Industrial equipment manufacturing",
+  "annual_revenue_target": "80000000.00",
+  "employee_count": 350,
+  "facility_count": 2,
+  "reporting_currency": "GBP",
+  "transaction_currencies": ["GBP", "EUR", "USD"],
+  "gross_margin_target": "0.32",
+  "ebitda_margin_target": "0.12",
+  "historical_start": 2021,
+  "historical_end": 2025,
+  "forecast_start": 2026,
+  "forecast_end": 2030,
+  "random_seed": 42,
+  "divisions": [
+    {"name": "Industrial pumps", "annual_revenue_target": "24000000.00"},
+    {"name": "Hydraulic systems", "annual_revenue_target": "18000000.00"},
+    {"name": "Precision components", "annual_revenue_target": "16000000.00"},
+    {"name": "Industrial control systems", "annual_revenue_target": "14000000.00"},
+    {"name": "Spare parts and servicing", "annual_revenue_target": "8000000.00"}
+  ],
+  "opening_balances": {
+    "1000": "5000000.00", "1100": "12000000.00",
+    "1200": "4000000.00", "1210": "3000000.00",
+    "1220": "5000000.00", "1300": "1000000.00",
+    "1500": "21000000.00", "1600": "1000000.00",
+    "2000": "8000000.00", "2100": "3000000.00",
+    "2200": "1000000.00", "2300": "3000000.00",
+    "2500": "15000000.00", "2600": "2000000.00",
+    "3000": "5000000.00", "3100": "15000000.00"
+  }
+}

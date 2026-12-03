@@ -1,0 +1,51 @@
+# Database schema
+
+Primary keys are integer IDs except `currencies.code`. All listed relationships
+are foreign keys; required fields are non-null. Natural uniqueness constraints
+protect company names, company-scoped names/codes, annual periods, exchange-rate
+dates by currency pair, and journal references by company.
+
+| Table | Purpose and principal fields |
+|---|---|
+| `currencies` | Three-letter code and name. |
+| `companies` | Name, location, industry, reporting currency, revenue target, workforce/facility counts, margin targets and random seed. |
+| `facilities` | Company, name and location. |
+| `departments` | Company and name. |
+| `product_divisions` | Company, name and annual revenue target. |
+| `products` | Division and name. |
+| `customers`, `suppliers` | Company, name and transaction currency. |
+| `exchange_rates` | Base/quote currencies, date and positive rate. |
+| `fiscal_periods` | Company, year, inclusive start/end dates and open flag. |
+| `accounts` | Company, code, name, classification, normal balance, postability. |
+| `journal_entries` | Company, fiscal period, unique reference, posting date and description. |
+| `journal_lines` | Entry, account, debit and credit in integer minor units. |
+| `alembic_version` | Current schema revision. |
+
+Facilities and departments are company-level placeholders rather than invented
+precise site locations or headcount allocations. Products, customers, suppliers
+and exchange rates have schemas but are intentionally unpopulated because no
+such identities or rates were specified. The two facilities are named
+“Manufacturing facility 1” and “Manufacturing facility 2”, both with the
+specified regional location. Five functional departments are illustrative.
+Periods are annual calendar years 2021-2030, including forecast containers.
+
+The chart includes assets, contra-assets, liabilities, equity, revenue and
+manufacturing/operating expenses with normal debit/credit sides. Accounts have
+no stored running balances. See `chart.py` for the detailed account list.
+
+Phase 2 adds economic variable definitions, run and scenario snapshots, shocks,
+monthly regimes and run-scoped observations with provenance. Economic FX is
+separate from the unscoped accounting rates; see [economics](economics.md).
+
+Phase 3A adds `factory_profiles` and `cost_centres`, `product_profiles`,
+`materials`, `bom_versions` and `bom_lines`, `work_centres` and
+`routing_operations`, `workforce_plans`, `customer_profiles`,
+`supplier_profiles`, and `supplier_materials`. Profile primary keys reference
+existing facility, product, customer or supplier IDs; they do not replace
+Phase 1 records. Planning prices, salaries, credit limits and machine costs use
+integer minor units via `MoneyType`; quantities and time use fixed-precision
+decimal columns. BOMs reference materials only, preventing a circular
+product/BOM graph by construction. The database enforces primary, foreign,
+unique and selected check constraints; higher-level unit, coverage and
+cross-entity checks require the validation service. See
+[manufacturing](manufacturing.md) for formulas and limitations.

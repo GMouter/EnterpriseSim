@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "enterprisesim"
+version = "0.1.0"
+description = "Manufacturing company and accounting foundation"
+requires-python = ">=3.11"
+dependencies = [
+  "SQLAlchemy>=2.0,<3",
+  "pydantic>=2.0,<3",
+  "alembic>=1.13,<2",
+  "pandas>=2.0,<4",
+  "numpy>=1.24,<3",
+  "scipy>=1.11,<2",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+postgres = ["psycopg[binary]>=3.1,<4"]
+
+[project.scripts]
+enterprisesim = "enterprisesim.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+enterprisesim = ["data/*.json", "migrations/script.py.mako"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

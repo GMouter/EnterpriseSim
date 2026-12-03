@@ -1,0 +1,9 @@
+{
+  "version": "2026-11-25.1",
+  "preference_multiplier": 3.0,
+  "regional_targets": {"UK": 0.45, "Europe": 0.35, "North America": 0.20},
+  "seasonality": {"uniform": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]},
+  "mean_order_size": {"manufactured": 8, "resale": 3, "service": 1.5},
+  "product_mean_order_size": {},
+  "max_requests_per_pair_month": 100000
+}

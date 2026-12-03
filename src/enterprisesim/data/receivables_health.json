@@ -1,0 +1,8 @@
+{
+  "version": "2026-11-25.1",
+  "profiles": {
+    "healthy": {"current": 0.90, "overdue_1_30": 0.08, "overdue_31_plus": 0.02, "exposure_weight": "credit_limit"},
+    "normal": {"current": 0.75, "overdue_1_30": 0.20, "overdue_31_plus": 0.05, "exposure_weight": "credit_limit"},
+    "distressed": {"current": 0.35, "overdue_1_30": 0.35, "overdue_31_plus": 0.30, "exposure_weight": "demand"}
+  }
+}

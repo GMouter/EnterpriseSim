@@ -1,0 +1,7 @@
+{
+  "version": "2026-11-25.1-pass-through",
+  "default_policy": {"method":"pass_through", "markup":"0.20", "pass_through":"0.50", "target_margin":"0.32", "minimum_margin":"0.15"},
+  "product_policies": {}, "region_adjustments":{"UK":"0", "Europe":"0", "North America":"0"},
+  "customer_discounts": {}, "volume_bands": [], "maximum_discount":"0.20",
+  "overrides":[], "local_reference_prices": {}, "market_index":"freight_index"
+}

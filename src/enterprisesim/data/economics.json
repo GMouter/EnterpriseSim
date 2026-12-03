@@ -1,0 +1,30 @@
+{
+  "seed": 42,
+  "transition": [
+    [0.83, 0.12, 0.04, 0.00, 0.01],
+    [0.05, 0.83, 0.08, 0.01, 0.03],
+    [0.01, 0.14, 0.72, 0.10, 0.03],
+    [0.00, 0.04, 0.06, 0.78, 0.12],
+    [0.08, 0.19, 0.05, 0.01, 0.67]
+  ],
+  "regime_gdp_shift": {"expansion": 1.5, "normal": 0.0, "slowdown": -1.5, "recession": -4.0, "recovery": 1.0},
+  "correlation": [[1.0, 0.5, 0.25, 0.15], [0.5, 1.0, 0.2, 0.1], [0.25, 0.2, 1.0, 0.3], [0.15, 0.1, 0.3, 1.0]],
+  "gdp_persistence": 0.8, "inflation_persistence": 0.85, "rate_persistence": 0.9,
+  "index_reversion": 0.04, "innovation_scale": 1.0,
+  "relationships": {
+    "ppi_energy": 0.25, "wage_cpi": 0.025, "policy_cpi": 0.5,
+    "fx_rate_differential": 0.0015, "commodity_activity": 0.002,
+    "commodity_ppi": 0.001, "demand_gdp": 0.35, "demand_rate": 0.001,
+    "demand_reversion": 0.02
+  },
+  "scenarios": {
+    "baseline": {"description": "Unshocked stochastic baseline."},
+    "strong_expansion": {"description": "Sustained expansion.", "regime_overrides": [{"start": "2026-01-01", "end": "2027-12-01", "regime": "expansion"}]},
+    "mild_recession": {"description": "Moderate downturn.", "regime_overrides": [{"start": "2026-01-01", "end": "2026-12-01", "regime": "slowdown"}], "shocks": [{"variable": "uk_gdp_growth", "start": "2026-01-01", "magnitude": -1.0, "duration": 12, "persistence": 0.7}]},
+    "severe_recession": {"description": "Deep broad-based recession.", "regime_overrides": [{"start": "2026-01-01", "end": "2027-06-01", "regime": "recession"}], "shocks": [{"variable": "uk_gdp_growth", "start": "2026-01-01", "magnitude": -3.0, "duration": 12, "persistence": 0.8}, {"variable": "euro_gdp_growth", "start": "2026-01-01", "magnitude": -2.0, "duration": 12, "persistence": 0.8}]},
+    "stagflation": {"description": "Weak growth with consumer price pressure.", "regime_overrides": [{"start": "2026-01-01", "end": "2027-06-01", "regime": "slowdown"}], "shocks": [{"variable": "uk_cpi_inflation", "start": "2026-01-01", "magnitude": 3.0, "duration": 12, "persistence": 0.8}]},
+    "energy_crisis": {"description": "Energy input price shock.", "shocks": [{"variable": "electricity_index", "start": "2026-01-01", "magnitude": 0.35, "duration": 12, "persistence": 0.8}, {"variable": "gas_index", "start": "2026-01-01", "magnitude": 0.5, "duration": 12, "persistence": 0.8}]},
+    "sterling_depreciation": {"description": "Sterling weakens against the euro and dollar.", "shocks": [{"variable": "gbp_eur", "start": "2026-01-01", "magnitude": -0.15, "duration": 12, "persistence": 0.8}, {"variable": "gbp_usd", "start": "2026-01-01", "magnitude": -0.15, "duration": 12, "persistence": 0.8}]},
+    "supply_chain_disruption": {"description": "Freight and electronics supply pressure.", "shocks": [{"variable": "freight_index", "start": "2026-01-01", "magnitude": 0.35, "duration": 12, "persistence": 0.8}, {"variable": "electronics_index", "start": "2026-01-01", "magnitude": 0.2, "duration": 12, "persistence": 0.8}]}
+  }
+}

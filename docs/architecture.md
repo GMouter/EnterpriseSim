@@ -1,0 +1,56 @@
+# Architecture and future interfaces
+
+The `src/enterprisesim` package separates configuration (`config`), ORM schema
+(`models`), exact money (`money`), connection/migrations (`db`), chart
+(`chart`), posting (`posting`), seed (`seed`), reporting (`reports`) and CLI
+(`cli`). The initial Alembic revision is packaged with the application; the
+CLI uses a live SQLAlchemy connection, including SQLite foreign-key settings.
+`alembic.ini` also supports normal Alembic commands from the source directory.
+
+## Posting boundary
+
+`post_journal(session, company_id=..., period_id=..., reference=...,
+posting_date=..., description=..., lines=[PostingLine(...)])` owns one
+transaction and requires a session without an active transaction. For a larger
+unit of work, `post_journal_in_transaction` requires an existing transaction;
+its caller must roll back if it raises. It validates the complete entry before
+insertion and flushes before returning. The database uniquely constrains the
+company/reference pair even under concurrent attempts; a race can raise an
+SQLAlchemy `IntegrityError`. Failures propagate and the owning context rolls
+back. Returned ORM objects normally expire on commit; use a session with
+`expire_on_commit=False` or access while attached if needed.
+
+All amounts are reporting-currency `Decimal` values with at most two decimal
+places, stored as signed 64-bit integer minor units, including on SQLite. This
+avoids SQLite's floating-point numeric affinity and round-trip errors. Non-finite
+and over-precision values and values outside the supported magnitude are
+rejected. SQL queries over monetary columns see **pence**, not pounds. Exchange
+rates are non-monetary `NUMERIC(20,10)` and are quoted as units of quote currency
+per one unit of base currency.
+
+The service is the mandatory ledger write boundary: the database enforces
+foreign keys, unique references and one positive side per line, but cannot
+enforce journal-wide balancing, period/company matching, open periods or account
+postability against arbitrary direct SQL. Restrict direct database write access
+in any production deployment. There is no journal-edit, reversal, or user
+authorisation API yet.
+
+## Extension points
+
+- Sales and procurement can provide source documents and explicit references,
+  dates, period IDs, and balanced reporting-currency posting lines.
+- Production and inventory can add quantities, costing and movements without
+  treating these account balances as item-level stock records.
+- FX processing can supply sourced exchange rates and translated journal amounts;
+  no automatic conversion exists here.
+- Future simulation and forecasting can read validated configuration, explicitly
+  initialise their own seeded NumPy generators, and generate auditable journals
+  through the posting boundary. Forecast periods are calendar-year containers
+  only, not forecasts.
+- Reporting consumers can use `trial_balance` and `opening_balance_sheet`,
+  both derived from ledger lines. They do not replace full financial statements.
+
+The economic environment is a separate, run-scoped module; see
+[economics](economics.md). It neither calls the journal service nor writes
+accounting exchange rates. There are no external API calls, synthetic
+transactions, valuation models, frontends, or Power BI automation.

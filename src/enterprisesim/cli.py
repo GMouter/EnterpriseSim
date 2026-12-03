@@ -1,0 +1,535 @@
+"""Command-line entry points."""
+
+import argparse
+import csv
+import json
+import os
+import sys
+from datetime import date
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from enterprisesim.config import load_config
+from enterprisesim.db import database_url, initialize_database, make_engine
+from enterprisesim.models import Company
+from enterprisesim.reports import opening_balance_sheet, trial_balance
+from enterprisesim.seed import seed_database
+from enterprisesim.economics.config import ModelConfig, load_economic_config
+from enterprisesim.economics.ensemble import ensemble_diagnostics
+from enterprisesim.economics.historical import import_history
+from enterprisesim.economics.store import dataset, diagnostics, get_run, save_simulation
+from enterprisesim.manufacturing.config import load_manufacturing_config
+from enterprisesim.manufacturing.feasibility import feasibility_audit
+from enterprisesim.manufacturing.design_comparison import compare_designs
+from enterprisesim.manufacturing.design_config import load_design_config
+from enterprisesim.manufacturing.active import activate, load_policy, resolve
+from enterprisesim.manufacturing.standard_cost import StandardCostCalculator
+from enterprisesim.commercial.receivables import reconcile_opening, seed_opening_receivables
+from enterprisesim.commercial.health import load_health_config, preview_health
+from enterprisesim.commercial.demand import reference_profiles, reference_summary, simulate_demand
+from enterprisesim.commercial.demand_config import load_demand_config
+from enterprisesim.commercial.demand_reports import export_requests, paired_ensemble, summary as demand_summary
+from enterprisesim.commercial.pricing_config import PricingConfig, load_pricing_config
+from enterprisesim.commercial.pricing import run_pricing
+from enterprisesim.commercial.pricing_reports import report as pricing_report, export as export_pricing, sensitivity
+from enterprisesim.commercial.quotation_config import load_quotation_config
+from enterprisesim.commercial.quotation import generate as generate_quotations, simulate_conversion, checked_quotation_run, transition
+from enterprisesim.commercial.quotation_models import Quotation
+from enterprisesim.commercial.quotation_reports import summary as quotation_summary, export as export_quotations, compare_strategies
+from enterprisesim.commercial.orders import generate_orders, cancel_order_line
+from enterprisesim.commercial.order_reports import (backlog_summary, capacity_exposure, export_orders,
+                                                       export_order_lines, export_order_events,
+                                                       compare_order_strategies)
+from enterprisesim.manufacturing.seed import seed_manufacturing
+from enterprisesim.manufacturing.reports import centre_capacity, export_master_data, production_cost, validate_master_data
+from enterprisesim.manufacturing.models import ProductProfile, WorkCentre, WorkforcePlan, CostCentre, FactoryProfile, CustomerProfile, SupplierMaterial, Material
+
+
+def load_comparison_config(config_json: str) -> dict:
+    return ModelConfig.model_validate_json(config_json).model_dump(exclude={"scenarios"})
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="enterprisesim")
+    parser.add_argument("--database-url", default=database_url())
+    parser.add_argument("--config", default=os.environ.get("ENTERPRISESIM_CONFIG"))
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("init-db")
+    sub.add_parser("seed")
+    tb = sub.add_parser("trial-balance")
+    tb.add_argument("--as-of", type=date.fromisoformat)
+    sub.add_parser("opening-balance-sheet")
+    ec = sub.add_parser("validate-economics")
+    ec.add_argument("--economic-config")
+    scenarios = sub.add_parser("list-scenarios")
+    scenarios.add_argument("--economic-config")
+    ensemble = sub.add_parser("economic-ensemble")
+    ensemble.add_argument("--economic-config")
+    ensemble.add_argument("--start-seed", type=int, default=0)
+    ensemble.add_argument("--count", type=int, default=100)
+    ensemble.add_argument("--start", type=date.fromisoformat, default=date(2026, 1, 1))
+    ensemble.add_argument("--end", type=date.fromisoformat, default=date(2027, 12, 1))
+    sim = sub.add_parser("simulate-economics")
+    sim.add_argument("--economic-config")
+    sim.add_argument("--scenario", required=True)
+    sim.add_argument("--run", required=True)
+    sim.add_argument("--seed", type=int)
+    imp = sub.add_parser("import-economics")
+    imp.add_argument("csv")
+    imp.add_argument("--run", required=True)
+    imp.add_argument("--missing", choices=["error", "omit"], default="error")
+    imp.add_argument("--selection", choices=["latest_available", "exact_month"], default="latest_available")
+    exp = sub.add_parser("export-economics")
+    exp.add_argument("--run", required=True)
+    exp.add_argument("--output", required=True)
+    diag = sub.add_parser("diagnose-economics")
+    diag.add_argument("--run", required=True)
+    comp = sub.add_parser("compare-economics")
+    comp.add_argument("--baseline", required=True)
+    comp.add_argument("--run", required=True)
+    mseed = sub.add_parser("seed-manufacturing")
+    mseed.add_argument("--manufacturing-config")
+    sub.add_parser("validate-master-data")
+    sub.add_parser("product-catalogue")
+    bom = sub.add_parser("bom-cost")
+    bom.add_argument("--sku", required=True)
+    sub.add_parser("work-centre-capacity")
+    audit = sub.add_parser("manufacturing-feasibility")
+    audit.add_argument("--practical-utilisation", type=Decimal, default=Decimal("0.85"))
+    audit.add_argument("--working-weeks", type=Decimal, default=Decimal("46"))
+    designs = sub.add_parser("compare-manufacturing-designs")
+    designs.add_argument("--design-config")
+    activation = sub.add_parser("activate-manufacturing")
+    activation.add_argument("--design", choices=["original", "hybrid"], default="hybrid")
+    activation.add_argument("--design-config")
+    activation.add_argument("--cost-policy")
+    activation.add_argument("--replace", action="store_true")
+    sub.add_parser("active-manufacturing")
+    sub.add_parser("active-manufacturing-report")
+    standard = sub.add_parser("standard-cost")
+    standard.add_argument("--sku", required=True)
+    ref = sub.add_parser("reference-demand")
+    ref.add_argument("--output")
+    ref.add_argument("--demand-config")
+    ref_validate = sub.add_parser("validate-reference-demand")
+    ref_validate.add_argument("--demand-config")
+    demand = sub.add_parser("simulate-demand")
+    demand.add_argument("--economic-run", required=True)
+    demand.add_argument("--run", required=True)
+    demand.add_argument("--start", type=date.fromisoformat, required=True)
+    demand.add_argument("--end", type=date.fromisoformat, required=True)
+    demand.add_argument("--seed", type=int, required=True)
+    demand.add_argument("--demand-config")
+    demand_report = sub.add_parser("demand-summary")
+    demand_report.add_argument("--run", required=True)
+    demand_report.add_argument("--by", choices=["product", "division", "customer", "region", "facility"], required=True)
+    demand_export = sub.add_parser("export-demand")
+    demand_export.add_argument("--run", required=True)
+    demand_export.add_argument("--output", required=True)
+    demand_compare = sub.add_parser("compare-demand")
+    demand_compare.add_argument("--baseline", required=True)
+    demand_compare.add_argument("--other", required=True)
+    demand_compare.add_argument("--start", type=date.fromisoformat, required=True)
+    demand_compare.add_argument("--end", type=date.fromisoformat, required=True)
+    demand_compare.add_argument("--start-seed", type=int, default=0)
+    demand_compare.add_argument("--count", type=int, default=30)
+    demand_compare.add_argument("--demand-config")
+    pc = sub.add_parser("validate-pricing")
+    pc.add_argument("--pricing-config")
+    pr = sub.add_parser("price-demand")
+    pr.add_argument("--demand-run", required=True)
+    pr.add_argument("--run", required=True)
+    pr.add_argument("--pricing-config")
+    ps = sub.add_parser("pricing-summary")
+    ps.add_argument("--run", required=True)
+    ps.add_argument("--by", choices=["all", "product", "division", "region", "currency"], default="all")
+    px = sub.add_parser("export-pricing")
+    px.add_argument("--run", required=True)
+    px.add_argument("--output", required=True)
+    pp = sub.add_parser("compare-pricing")
+    pp.add_argument("--runs", nargs="+", required=True)
+    pd = sub.add_parser("demand-sensitivity")
+    pd.add_argument("--baseline", required=True)
+    pd.add_argument("--recession", required=True)
+    pd.add_argument("--start", type=date.fromisoformat, default=date(2026, 1, 1))
+    qc = sub.add_parser("validate-quotations")
+    qc.add_argument("--quotation-config")
+    qg = sub.add_parser("generate-quotations")
+    qg.add_argument("--pricing-run", required=True)
+    qg.add_argument("--run", required=True)
+    qg.add_argument("--horizon", type=date.fromisoformat, required=True)
+    qg.add_argument("--quotation-config")
+    qs = sub.add_parser("simulate-quotations")
+    qs.add_argument("--run", required=True)
+    qs.add_argument("--seed", type=int, required=True)
+    qr = sub.add_parser("quotation-summary")
+    qr.add_argument("--run", required=True)
+    qr.add_argument("--as-of", type=date.fromisoformat, required=True)
+    qe = sub.add_parser("export-quotations")
+    qe.add_argument("--run", required=True)
+    qe.add_argument("--as-of", type=date.fromisoformat, required=True)
+    qe.add_argument("--output", required=True)
+    qw = sub.add_parser("withdraw-quotation")
+    qw.add_argument("--run", required=True)
+    qw.add_argument("--quotation", required=True)
+    qw.add_argument("--date", type=date.fromisoformat, required=True)
+    qw.add_argument("--reason", required=True)
+    qcomp = sub.add_parser("compare-quotation-strategies")
+    qcomp.add_argument("--runs", nargs="+", required=True)
+    qcomp.add_argument("--start-seed", type=int, default=0)
+    qcomp.add_argument("--count", type=int, default=30)
+    og = sub.add_parser("generate-orders")
+    og.add_argument("--quotation-run", required=True)
+    og.add_argument("--run", required=True)
+    og.add_argument("--created-through", type=date.fromisoformat, required=True)
+    for command_name in ("order-summary", "backlog-report", "order-intake-report", "backlog-capacity"):
+        order_report = sub.add_parser(command_name)
+        order_report.add_argument("--run", required=True)
+        order_report.add_argument("--as-of", type=date.fromisoformat, required=True)
+    oc = sub.add_parser("cancel-order")
+    oc.add_argument("--run", required=True)
+    oc.add_argument("--order", required=True)
+    oc.add_argument("--sku", required=True)
+    oc.add_argument("--date", type=date.fromisoformat, required=True)
+    oc.add_argument("--quantity", type=int, required=True)
+    oc.add_argument("--reason", required=True)
+    for command_name in ("export-sales-orders", "export-order-lines", "export-order-events"):
+        order_export = sub.add_parser(command_name)
+        order_export.add_argument("--run", required=True)
+        order_export.add_argument("--as-of", type=date.fromisoformat, required=True)
+        order_export.add_argument("--output", required=True)
+    ocmp = sub.add_parser("compare-order-strategies")
+    ocmp.add_argument("--reference-run", required=True)
+    ocmp.add_argument("--higher-run", required=True)
+    ocmp.add_argument("--start-seed", type=int, default=0)
+    ocmp.add_argument("--count", type=int, default=30)
+    sub.add_parser("seed-opening-receivables")
+    sub.add_parser("reconcile-opening-receivables")
+    health = sub.add_parser("compare-receivables-health")
+    health.add_argument("--health-config")
+    sub.add_parser("workforce-report")
+    sub.add_parser("customer-concentration")
+    sub.add_parser("supplier-dependencies")
+    master_export = sub.add_parser("export-master-data")
+    master_export.add_argument("--output", required=True)
+    master_export.add_argument("--kind", choices=["products", "materials", "customers", "suppliers", "supplier-materials",
+                                                   "workforce", "bom", "routings", "work-centres"], default="products")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "init-db":
+            initialize_database(args.database_url)
+            print("Database migrated to head.")
+            return 0
+        if args.command == "economic-ensemble":
+            econ = load_economic_config(args.economic_config)
+            print(json.dumps(ensemble_diagnostics(econ, start_seed=args.start_seed, count=args.count,
+                                                   start=args.start, end=args.end), indent=2, allow_nan=False))
+            return 0
+        if args.command == "validate-pricing":
+            config = load_pricing_config(args.pricing_config)
+            print(f"Pricing configuration valid: {config.version}")
+            return 0
+        if args.command == "validate-quotations":
+            config = load_quotation_config(args.quotation_config)
+            print(f"Quotation configuration valid: {config.version}")
+            return 0
+        if args.command in {"generate-orders", "order-summary", "backlog-report", "order-intake-report",
+                            "backlog-capacity", "cancel-order", "export-sales-orders", "export-order-lines",
+                            "export-order-events", "compare-order-strategies"}:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command == "generate-orders":
+                        result = generate_orders(session, args.quotation_run, args.run, args.created_through)
+                        print(json.dumps(result, indent=2))
+                    elif args.command in {"order-summary", "backlog-report", "order-intake-report"}:
+                        print(json.dumps(backlog_summary(session, args.run, args.as_of), indent=2))
+                    elif args.command == "backlog-capacity":
+                        print(json.dumps(capacity_exposure(session, args.run, args.as_of), indent=2))
+                    elif args.command == "cancel-order":
+                        cancel_order_line(session, args.run, args.order, args.sku, args.date,
+                                          args.quantity, args.reason)
+                        print("Sales order line cancellation recorded.")
+                    elif args.command == "export-sales-orders":
+                        count = export_orders(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} sales orders.")
+                    elif args.command == "export-order-lines":
+                        count = export_order_lines(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} sales order lines.")
+                    elif args.command == "export-order-events":
+                        count = export_order_events(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} sales order lifecycle events.")
+                    else:
+                        result = compare_order_strategies(
+                            session, args.reference_run, args.higher_run, args.start_seed, args.count)
+                        print(json.dumps(result, indent=2, allow_nan=False))
+                return 0
+            finally:
+                engine.dispose()
+        if args.command in {"generate-quotations", "simulate-quotations", "quotation-summary",
+                            "export-quotations", "withdraw-quotation", "compare-quotation-strategies"}:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command == "generate-quotations":
+                        run_id = generate_quotations(session, args.pricing_run, args.run, args.horizon,
+                                                     load_quotation_config(args.quotation_config))
+                        print(f"Created quotation run {args.run} (id {run_id}).")
+                    elif args.command == "simulate-quotations":
+                        count = simulate_conversion(session, args.run, args.seed)
+                        print(f"Simulated {count} quotations.")
+                    elif args.command == "quotation-summary":
+                        print(json.dumps(quotation_summary(session, args.run, args.as_of), indent=2))
+                    elif args.command == "export-quotations":
+                        count = export_quotations(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} quotations.")
+                    elif args.command == "compare-quotation-strategies":
+                        print(json.dumps(compare_strategies(session, args.runs, args.start_seed, args.count), indent=2))
+                    else:
+                        with session.begin():
+                            run = checked_quotation_run(session, args.run)
+                            if run.state != "generated" or args.date > run.horizon:
+                                raise ValueError("withdrawals must precede conversion and fall within the horizon")
+                            quote = session.scalar(select(Quotation).where(Quotation.run_id == run.id,
+                                                                          Quotation.reference == args.quotation))
+                            if quote is None:
+                                raise ValueError("quotation not found")
+                            transition(session, quote, "withdrawn", args.date, args.reason)
+                        print("Quotation withdrawn.")
+                return 0
+            finally:
+                engine.dispose()
+        if args.command in {"price-demand", "pricing-summary", "export-pricing", "compare-pricing", "demand-sensitivity"}:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command == "price-demand":
+                        run_id = run_pricing(session, args.demand_run, args.run, load_pricing_config(args.pricing_config))
+                        print(f"Saved indicative pricing run {args.run} (id {run_id}).")
+                    elif args.command == "pricing-summary":
+                        print(json.dumps(pricing_report(session, args.run, args.by), indent=2))
+                    elif args.command == "export-pricing":
+                        count = export_pricing(session, args.run, args.output)
+                        print(f"Exported {count} pricing proposals.")
+                    elif args.command == "compare-pricing":
+                        from enterprisesim.commercial.pricing_reports import results
+                        runs = [results(session, name)[0] for name in args.runs]
+                        if len({r.demand_run_id for r in runs}) != 1:
+                            raise ValueError("pricing runs must refer to the same demand dataset")
+                        print(json.dumps({name: pricing_report(session, name) for name in args.runs}, indent=2))
+                    else:
+                        print(json.dumps(sensitivity(session, load_config(args.config).name, args.baseline,
+                                                     args.recession, args.start), indent=2, allow_nan=False))
+                return 0
+            finally:
+                engine.dispose()
+        if args.command in {"reference-demand", "validate-reference-demand", "simulate-demand",
+                            "demand-summary", "export-demand", "compare-demand"}:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    name = load_config(args.config).name
+                    if args.command in {"reference-demand", "validate-reference-demand"}:
+                        profiles = reference_profiles(session, name, load_demand_config(args.demand_config))
+                        if args.command == "reference-demand" and args.output:
+                            with open(args.output, "w", encoding="utf-8", newline="") as stream:
+                                writer = csv.writer(stream)
+                                writer.writerow(["customer_code", "sku", "division", "region", "facility_id", "unit",
+                                                 "reference_price_gbp", "annual_reference_value_gbp", "annual_reference_quantity"])
+                                writer.writerows((p.customer_code, p.sku, p.division, p.region, p.facility_id, p.unit,
+                                                  p.price, p.annual_value, p.annual_value / float(p.price)) for p in profiles)
+                        print(json.dumps(reference_summary(profiles), indent=2, allow_nan=False))
+                    elif args.command == "simulate-demand":
+                        run_id = simulate_demand(session, name, args.economic_run, args.run, args.start, args.end,
+                                                 args.seed, load_demand_config(args.demand_config))
+                        print(f"Saved company demand run {args.run} (id {run_id}).")
+                    elif args.command == "demand-summary":
+                        print(json.dumps(demand_summary(session, args.run, args.by), indent=2, allow_nan=False))
+                    elif args.command == "export-demand":
+                        count = export_requests(session, args.run, args.output)
+                        print(f"Exported {count} purchase requests.")
+                    else:
+                        result = paired_ensemble(session, name, args.baseline, args.other, args.start, args.end,
+                                                 args.start_seed, args.count, load_demand_config(args.demand_config))
+                        print(json.dumps(result, indent=2, allow_nan=False))
+                return 0
+            finally:
+                engine.dispose()
+        if args.command in {"seed-manufacturing", "validate-master-data", "product-catalogue", "bom-cost", "work-centre-capacity", "manufacturing-feasibility", "compare-manufacturing-designs",
+                            "activate-manufacturing", "active-manufacturing", "active-manufacturing-report", "standard-cost",
+                            "seed-opening-receivables", "reconcile-opening-receivables", "compare-receivables-health",
+                            "workforce-report", "customer-concentration", "supplier-dependencies", "export-master-data"}:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command in {"manufacturing-feasibility", "bom-cost", "work-centre-capacity"}:
+                        print("Reference-only legacy master report; use active-manufacturing-report or standard-cost for the active design.", file=sys.stderr)
+                    if args.command == "export-master-data" and args.kind in {"routings", "work-centres", "products"}:
+                        print("Export contains legacy reference masters, not the selected design.", file=sys.stderr)
+                    if args.command == "seed-manufacturing":
+                        seed_manufacturing(session, load_config(args.config), load_manufacturing_config(args.manufacturing_config))
+                        print("Manufacturing planning masters seeded.")
+                    elif args.command == "activate-manufacturing":
+                        result = activate(session, load_config(args.config).name, design=args.design,
+                                          design_config=load_design_config(args.design_config),
+                                          policy=load_policy(args.cost_policy), replace=args.replace)
+                        print(json.dumps(result, indent=2))
+                    elif args.command == "active-manufacturing":
+                        revision, snapshot = resolve(session, load_config(args.config).name)
+                        print(json.dumps({"design": snapshot.design_name, "version": revision.version,
+                                          "sha256": revision.digest, "master_sha256": revision.master_digest}, indent=2))
+                    elif args.command == "active-manufacturing-report":
+                        report = StandardCostCalculator(session, load_config(args.config).name).annual_report()
+                        print(json.dumps(report, indent=2, default=str, allow_nan=False))
+                    elif args.command == "standard-cost":
+                        report = StandardCostCalculator(session, load_config(args.config).name).calculate(args.sku)
+                        print(json.dumps(report, indent=2, default=str, allow_nan=False))
+                    elif args.command == "seed-opening-receivables":
+                        seed_opening_receivables(session, load_config(args.config).name)
+                        print("Synthetic opening receivables seeded.")
+                    elif args.command == "reconcile-opening-receivables":
+                        result = reconcile_opening(session, load_config(args.config).name)
+                        print(json.dumps(result, indent=2))
+                        if not result["reconciled"]:
+                            return 1
+                    elif args.command == "compare-receivables-health":
+                        result = preview_health(session, load_config(args.config).name, load_health_config(args.health_config))
+                        print(json.dumps(result, indent=2, allow_nan=False))
+                    elif args.command == "validate-master-data":
+                        print(json.dumps(validate_master_data(session), indent=2))
+                    elif args.command == "manufacturing-feasibility":
+                        print(json.dumps(feasibility_audit(session, load_config(args.config).name,
+                                                           practical_utilisation=args.practical_utilisation,
+                                                           working_weeks=args.working_weeks), indent=2, allow_nan=False))
+                    elif args.command == "compare-manufacturing-designs":
+                        result = compare_designs(session, load_config(args.config).name, load_design_config(args.design_config))
+                        print(json.dumps(result, indent=2, allow_nan=False))
+                    elif args.command == "product-catalogue":
+                        items = session.scalars(select(ProductProfile).order_by(ProductProfile.sku)).all()
+                        if not items:
+                            raise ValueError("no products found; seed manufacturing data first")
+                        for item in items:
+                            print(f"{item.sku} | {item.description} | {item.product_type} | GBP {item.selling_price:.2f}")
+                    elif args.command == "bom-cost":
+                        costs = production_cost(session, args.sku)
+                        print(json.dumps({key: str(value) for key, value in costs.items()}, indent=2))
+                    elif args.command == "work-centre-capacity":
+                        centres = session.scalars(select(WorkCentre).order_by(WorkCentre.code)).all()
+                        if not centres:
+                            raise ValueError("no work centres found; seed manufacturing data first")
+                        for centre in centres:
+                            print(f"{centre.code} | {centre.name} | {centre_capacity(centre):.2f} machine hours/year")
+                    elif args.command == "workforce-report":
+                        factories = session.scalars(select(FactoryProfile).order_by(FactoryProfile.code)).all()
+                        if not factories:
+                            raise ValueError("no factory profiles found; seed manufacturing data first")
+                        for factory in factories:
+                            plans = session.scalars(select(WorkforcePlan).join(CostCentre).where(CostCentre.facility_id == factory.facility_id)).all()
+                            print(f"{factory.code} | {factory.location} | {sum(p.headcount for p in plans)} employees")
+                    elif args.command == "customer-concentration":
+                        customers = session.scalars(select(CustomerProfile).order_by(CustomerProfile.demand_weight.desc())).all()
+                        if not customers:
+                            raise ValueError("no customer profiles found")
+                        for count in (1, 5, 10):
+                            print(f"Top {count}: {sum((c.demand_weight for c in customers[:count]), Decimal(0)):.2%}")
+                    elif args.command == "supplier-dependencies":
+                        materials = session.scalars(select(Material).order_by(Material.code)).all()
+                        if not materials:
+                            raise ValueError("no materials found")
+                        for material in materials:
+                            suppliers = session.scalars(select(SupplierMaterial.supplier_id).where(SupplierMaterial.material_id == material.id)).all()
+                            print(f"{material.code} | {material.description} | {len(suppliers)} suppliers")
+                    else:
+                        count = export_master_data(session, args.output, args.kind)
+                        print(f"Exported {count} {args.kind} to {args.output}.")
+                return 0
+            finally:
+                engine.dispose()
+        if args.command in {"validate-economics", "list-scenarios"}:
+            econ = load_economic_config(args.economic_config)
+            if args.command == "validate-economics":
+                print("Economic configuration valid.")
+            else:
+                for name, scenario in econ.scenarios.items():
+                    print(f"{name}: {scenario.description}")
+            return 0
+        if args.command in {"simulate-economics", "import-economics", "export-economics", "diagnose-economics", "compare-economics"}:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command == "simulate-economics":
+                        econ = load_economic_config(args.economic_config)
+                        seed = econ.seed if args.seed is None else args.seed
+                        run_id = save_simulation(session, econ, args.scenario, args.run, seed)
+                        print(f"Saved simulation {args.run} (id {run_id}, seed {seed}).")
+                    elif args.command == "import-economics":
+                        run_id = import_history(session, args.csv, args.run, args.missing, args.selection)
+                        print(f"Imported historical replay {args.run} (id {run_id}).")
+                    elif args.command == "export-economics":
+                        dataset(session, args.run).to_csv(args.output, index=False)
+                        print(f"Exported {args.run} to {args.output}.")
+                    elif args.command == "diagnose-economics":
+                        print(json.dumps(diagnostics(session, args.run), indent=2, allow_nan=False))
+                    else:
+                        baseline_run = get_run(session, args.baseline)
+                        other_run = get_run(session, args.run)
+                        if baseline_run.mode != "synthetic" or other_run.mode != "synthetic" or baseline_run.seed != other_run.seed:
+                            raise ValueError("comparison requires synthetic runs with the same seed")
+                        baseline_config = load_comparison_config(baseline_run.config_json)
+                        other_config = load_comparison_config(other_run.config_json)
+                        if baseline_config != other_config:
+                            raise ValueError("comparison requires identical model parameters")
+                        left = dataset(session, args.baseline).set_index("date").select_dtypes(include="number")
+                        right = dataset(session, args.run).set_index("date").select_dtypes(include="number")
+                        delta = right - left
+                        print(json.dumps({"baseline": args.baseline, "run": args.run,
+                                          "mean_difference": delta.mean().to_dict(),
+                                          "max_absolute_difference": delta.abs().max().to_dict()}, indent=2))
+                return 0
+            finally:
+                engine.dispose()
+        config = load_config(args.config)
+        engine = make_engine(args.database_url)
+        try:
+            with Session(engine) as session:
+                if args.command == "seed":
+                    seed_database(session, config)
+                    print("Company master data and opening journal seeded.")
+                    return 0
+                company = session.scalar(select(Company).where(Company.name == config.name))
+                if company is None:
+                    raise ValueError("company not found; initialise and seed the database first")
+                if args.command == "trial-balance":
+                    rows = trial_balance(session, company.id, as_of=args.as_of)
+                    print(f"Trial balance ({company.reporting_currency})")
+                    print(f'{"Code":<6} {"Account":<35} {"Debit":>18} {"Credit":>18}')
+                    for row in rows:
+                        print(f"{row.code:<6} {row.name:<35} {row.debit:>18,.2f} {row.credit:>18,.2f}")
+                    print(f'{"Total":<42} {sum((r.debit for r in rows), Decimal(0)):>18,.2f} {sum((r.credit for r in rows), Decimal(0)):>18,.2f}')
+                else:
+                    rows = opening_balance_sheet(session, company.id)
+                    if not rows:
+                        raise ValueError("opening journal not found")
+                    print(f"Opening balance sheet at 2021-01-01 ({company.reporting_currency})")
+                    for kind in ("asset", "liability", "equity"):
+                        print(kind.capitalize())
+                        for row in rows:
+                            if row.classification == kind:
+                                amount = row.debit - row.credit if kind == "asset" else row.credit - row.debit
+                                print(f"  {row.code} {row.name:<35} {amount:>18,.2f}")
+                        total = sum(((r.debit - r.credit if kind == "asset" else r.credit - r.debit)
+                                     for r in rows if r.classification == kind), Decimal(0))
+                        print(f"  Total {kind:<33} {total:>18,.2f}")
+            return 0
+        finally:
+            engine.dispose()
+    except (ValueError, OSError, SQLAlchemyError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

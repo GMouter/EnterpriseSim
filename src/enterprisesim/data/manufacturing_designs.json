@@ -1,0 +1,61 @@
+{
+  "version": "2026-11-25.2",
+  "working_weeks": 46,
+  "practical_utilisation": 0.85,
+  "division_min_fraction": 0.5,
+  "division_max_fraction": 1.5,
+  "machine_replacement_gbp": 200000,
+  "designs": {
+    "original": {
+      "description": "Original master data with cascading operation yield.",
+      "mode": "original",
+      "centres": {},
+      "routes": {},
+      "outsourced_cost_per_unit": 0
+    },
+    "revised": {
+      "description": "Differentiated internal machining, assembly and testing; synthetic engineering hypothesis.",
+      "mode": "alternative",
+      "centres": {
+        "A-WC1": 8, "A-WC2": 10, "A-WC3": 6,
+        "B-WC1": 10, "B-WC2": 8, "B-WC3": 6
+      },
+      "routes": {
+        "Industrial pumps": [
+          {"centre": "WC1", "machine_hours": 1.3, "labour_hours": 0.5, "setup_hours": 1.0, "yield_fraction": 0.98},
+          {"centre": "WC2", "machine_hours": 0.9, "labour_hours": 1.2, "setup_hours": 0.5, "yield_fraction": 0.99},
+          {"centre": "WC3", "machine_hours": 0.6, "labour_hours": 0.35, "setup_hours": 0.3, "yield_fraction": 0.99}
+        ],
+        "Hydraulic systems": [
+          {"centre": "WC1", "machine_hours": 0.8, "labour_hours": 0.4, "setup_hours": 0.8, "yield_fraction": 0.98},
+          {"centre": "WC2", "machine_hours": 0.8, "labour_hours": 1.1, "setup_hours": 0.5, "yield_fraction": 0.99},
+          {"centre": "WC3", "machine_hours": 0.8, "labour_hours": 0.4, "setup_hours": 0.3, "yield_fraction": 0.99}
+        ],
+        "Precision components": [
+          {"centre": "WC1", "machine_hours": 1.5, "labour_hours": 0.35, "setup_hours": 0.7, "yield_fraction": 0.97},
+          {"centre": "WC3", "machine_hours": 0.25, "labour_hours": 0.2, "setup_hours": 0.2, "yield_fraction": 0.99}
+        ],
+        "Industrial control systems": [
+          {"centre": "WC2", "machine_hours": 0.6, "labour_hours": 1.2, "setup_hours": 0.5, "yield_fraction": 0.99},
+          {"centre": "WC3", "machine_hours": 0.7, "labour_hours": 0.45, "setup_hours": 0.3, "yield_fraction": 0.98}
+        ],
+        "Spare parts and servicing": [
+          {"centre": "WC1", "machine_hours": 0.5, "labour_hours": 0.25, "setup_hours": 0.5, "yield_fraction": 0.98},
+          {"centre": "WC2", "machine_hours": 0.25, "labour_hours": 0.4, "setup_hours": 0.25, "yield_fraction": 0.99}
+        ]
+      },
+      "outsourced_cost_per_unit": 0
+    },
+    "hybrid": {
+      "description": "Buy rough-machining services externally while retaining assembly, integration, and tests.",
+      "mode": "hybrid",
+      "centres": {
+        "A-WC1": 4, "A-WC2": 10, "A-WC3": 6,
+        "B-WC1": 4, "B-WC2": 8, "B-WC3": 6
+      },
+      "routes": {},
+      "outsourced_cost_per_unit": 95,
+      "outsourced_centres": ["WC1"]
+    }
+  }
+}

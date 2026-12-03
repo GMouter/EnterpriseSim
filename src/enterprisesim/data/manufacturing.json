@@ -1,0 +1,13 @@
+{
+  "seed": 42,
+  "factories": [
+    {"placeholder": "Manufacturing facility 1", "code": "A", "location": "Sunderland", "employees": 210},
+    {"placeholder": "Manufacturing facility 2", "code": "B", "location": "County Durham", "employees": 140}
+  ],
+  "customers": 150,
+  "suppliers": 80,
+  "regional_weights": {"UK": 0.45, "Europe": 0.35, "North America": 0.20},
+  "annual_working_days": 240,
+  "maintenance_fraction": 0.1,
+  "employer_fraction": 0.2
+}
