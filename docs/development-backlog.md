@@ -1,6 +1,6 @@
 # Development backlog and known limitations
 
-This document records known limitations and deferred work after Phase 3B.5.
+This document records known limitations and deferred work after Phase 3B.6.
 It is a planning aid, not a commitment to implement every item in the listed
 order.
 
@@ -8,10 +8,11 @@ order.
 
 The application currently models synthetic economic conditions, customer
 demand, indicative pricing, quotation conversion, accepted-quotation sales
-orders, order backlog, and run-scoped credit decisions against synthetic
-exposure snapshots. It does not yet model production execution, fulfilment,
-dispatch, invoices, revenue recognition, operational accounting or financial
-statements driven by simulated commercial activity.
+orders, order backlog, run-scoped credit decisions against synthetic exposure
+snapshots, and dated run-scoped commercial events/customer-state projections.
+It does not yet model production execution, fulfilment, dispatch, invoices,
+revenue recognition, operational accounting or financial statements driven by
+simulated commercial activity.
 
 Economic, demand, pricing, quotation and customer-conversion assumptions are
 synthetic. They are deterministic/configurable where implemented, but are not
@@ -21,10 +22,14 @@ accounting results.
 
 ## Deferred functional work
 
-- **Commercial events and customer dynamics:** add run-scoped dated events,
-  effective-dated customer state projections, and validated deterministic and
-  stochastic event scenarios. Current customer dynamics are fixed by the
-  commercial master data and configuration.
+- **Synthetic acquisition identities:** acquisitions currently activate an
+  existing fictional customer profile as an inactive prospect in the event
+  run. Add a validated, run-scoped synthetic customer identity and attributes
+  before modeling acquisition beyond the current demonstration.
+- **Commercial event calibration:** current event rates, weights, magnitudes,
+  durations and impacts are illustrative assumptions, not empirically
+  calibrated behavior. Define suitable evidence and validation before
+  presenting event scenarios as forecasts.
 - **Production and inventory execution:** introduce inventory availability,
   production scheduling, work execution, yield/scrap, stock movements and
   goods dispatch only after the required operational rules and validations are
@@ -71,4 +76,13 @@ After Phase 3B.5, the full SQLite test suite reports 120 passing tests and the
 database is at Alembic head `f57ac81a6b3b`. The opening balance sheet and
 receivables still reconcile; the original opening journal remains unchanged.
 These results should be re-run when code or schema changes and are not
+guarantees about another database or runtime environment.
+
+Phase 3B.6 adds migration `2b93f2c0e751`, run-scoped commercial events,
+customer-state projections, and a matched three-month scenario interface.
+The verified Phase 3B.6 baseline is 123 passing SQLite tests, Alembic head
+`2b93f2c0e751` with no detected schema drift, GBP 52,000,000 opening assets
+balanced by GBP 32,000,000 liabilities and GBP 20,000,000 equity, and 150
+opening receivables reconciling to GBP 12,000,000. The event integration tests
+confirm no journal additions. These are local results for this revision, not
 guarantees about another database or runtime environment.

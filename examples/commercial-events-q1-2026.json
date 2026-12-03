@@ -1,0 +1,57 @@
+[
+  {
+    "event_id": "expand-customer-001",
+    "event_type": "customer_expansion",
+    "customer_code": "CUS-001",
+    "effective_date": "2026-01-15",
+    "end_date": "2026-02-28",
+    "severity": 0.25,
+    "reason_code": "demonstration_customer_expansion"
+  },
+  {
+    "event_id": "loss-customer-002",
+    "event_type": "customer_loss",
+    "customer_code": "CUS-002",
+    "effective_date": "2026-02-01",
+    "severity": 1,
+    "reason_code": "demonstration_customer_loss"
+  },
+  {
+    "event_id": "contract-award-customer-003",
+    "event_type": "major_contract_award",
+    "customer_code": "CUS-003",
+    "product_sku": "SKU-001",
+    "effective_date": "2026-01-15",
+    "end_date": "2026-03-31",
+    "severity": 0,
+    "parameters": {
+      "monthly_quantity": 30
+    },
+    "reason_code": "demonstration_major_contract"
+  },
+  {
+    "event_id": "insolvency-customer-004",
+    "event_type": "customer_insolvency",
+    "customer_code": "CUS-004",
+    "effective_date": "2026-02-01",
+    "severity": 1,
+    "reason_code": "demonstration_insolvency"
+  },
+  {
+    "event_id": "competition-customer-005",
+    "event_type": "competitive_pressure",
+    "customer_code": "CUS-005",
+    "effective_date": "2026-01-01",
+    "end_date": "2026-02-28",
+    "severity": 0.2,
+    "reason_code": "demonstration_competitive_pressure"
+  },
+  {
+    "event_id": "acquisition-customer-006",
+    "event_type": "customer_acquisition",
+    "customer_code": "CUS-006",
+    "effective_date": "2026-03-01",
+    "severity": 0.15,
+    "reason_code": "demonstration_customer_acquisition"
+  }
+]

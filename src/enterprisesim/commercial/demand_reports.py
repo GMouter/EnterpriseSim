@@ -13,6 +13,7 @@ from enterprisesim.commercial.demand import (REGION_VARIABLE, customer_fingerpri
                                               expected_quantity, reference_profiles, requests_for, selected_months)
 from enterprisesim.commercial.demand_config import DemandConfig
 from enterprisesim.commercial.demand_models import CompanySimulationRun, ExpectedDemand, PurchaseRequest
+from enterprisesim.commercial.event_models import ContractDemand
 from enterprisesim.economics.models import EconomicRun
 from enterprisesim.manufacturing.activation_models import ManufacturingRevision
 from enterprisesim.manufacturing.active import digest, master_fingerprint, resolve
@@ -66,6 +67,25 @@ def summary(session: Session, name: str, dimension: str) -> list[dict]:
                                         "request_count": 0, "max_request_quantity": 0})
         group["expected_quantity"] += item.expected_quantity
         group["expected_reference_value_gbp"] += item.expected_quantity * float(item.reference_price)
+        pair_group[(item.month, item.customer_id, item.product_id)] = key
+    contract_rows = session.execute(
+        select(ContractDemand, CustomerProfile, ProductProfile, ProductDivision)
+        .join(CustomerProfile, CustomerProfile.customer_id == ContractDemand.customer_id)
+        .join(ProductProfile, ProductProfile.product_id == ContractDemand.product_id)
+        .join(Product, Product.id == ProductProfile.product_id)
+        .join(ProductDivision, ProductDivision.id == Product.division_id)
+        .where(ContractDemand.company_run_id == run.id)
+    ).all()
+    for item, customer, product, division in contract_rows:
+        key_value = {"product": product.sku, "division": division.name, "customer": customer.code,
+                     "region": customer.region, "facility": factories.get(product.facility_id, "not_applicable")}[dimension]
+        key = (item.month, key_value)
+        group = groups.setdefault(key, {"month": item.month.isoformat(), dimension: key_value,
+                                        "expected_quantity": 0.0, "expected_reference_value_gbp": 0.0,
+                                        "requested_quantity": 0, "requested_reference_value_gbp": 0.0,
+                                        "request_count": 0, "max_request_quantity": 0})
+        group["expected_quantity"] += item.expected_quantity
+        group["expected_reference_value_gbp"] += item.expected_quantity * float(product.selling_price)
         pair_group[(item.month, item.customer_id, item.product_id)] = key
     for item in session.scalars(select(PurchaseRequest).where(PurchaseRequest.run_id == run.id)):
         month = item.request_date.replace(day=1)

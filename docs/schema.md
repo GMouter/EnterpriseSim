@@ -49,3 +49,11 @@ product/BOM graph by construction. The database enforces primary, foreign,
 unique and selected check constraints; higher-level unit, coverage and
 cross-entity checks require the validation service. See
 [manufacturing](manufacturing.md) for formulas and limitations.
+
+Phase 3B.6 adds `commercial_event_runs`, `commercial_events`,
+`customer_state_projections`, and `commercial_contract_demand`. These are
+attached to a single company demand run and preserve immutable event inputs,
+dated projected customer state, and incremental contract demand. They do not
+add accounting journals or mutate customer master rows. See
+[commercial events](commercial-events.md) for state transitions, reports, and
+synthetic assumptions.

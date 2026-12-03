@@ -1,0 +1,42 @@
+{
+  "version": "2026-12-03.1",
+  "events_per_customer_month": 0.015,
+  "maximum_events": 50,
+  "event_weights": {
+    "customer_acquisition": 0.08,
+    "customer_loss": 0.08,
+    "customer_expansion": 0.16,
+    "customer_contraction": 0.12,
+    "major_contract_award": 0.08,
+    "contract_cancellation": 0.04,
+    "credit_deterioration": 0.12,
+    "customer_insolvency": 0.03,
+    "competitive_pressure": 0.17,
+    "relationship_improvement": 0.12
+  },
+  "magnitudes": {
+    "customer_acquisition": {"minimum": 0.05, "maximum": 0.25},
+    "customer_loss": {"minimum": 1.0, "maximum": 1.0},
+    "customer_expansion": {"minimum": 0.10, "maximum": 0.40},
+    "customer_contraction": {"minimum": 0.10, "maximum": 0.40},
+    "major_contract_award": {"minimum": 0.0, "maximum": 0.0},
+    "contract_cancellation": {"minimum": 0.0, "maximum": 0.0},
+    "credit_deterioration": {"minimum": 0.0, "maximum": 0.0},
+    "customer_insolvency": {"minimum": 1.0, "maximum": 1.0},
+    "competitive_pressure": {"minimum": 0.05, "maximum": 0.30},
+    "relationship_improvement": {"minimum": 0.05, "maximum": 0.30}
+  },
+  "durations_days": {
+    "customer_acquisition": {"minimum": 0, "maximum": 0},
+    "customer_loss": {"minimum": 0, "maximum": 0},
+    "customer_expansion": {"minimum": 30, "maximum": 180},
+    "customer_contraction": {"minimum": 30, "maximum": 180},
+    "major_contract_award": {"minimum": 30, "maximum": 180},
+    "contract_cancellation": {"minimum": 0, "maximum": 0},
+    "credit_deterioration": {"minimum": 0, "maximum": 0},
+    "customer_insolvency": {"minimum": 0, "maximum": 0},
+    "competitive_pressure": {"minimum": 30, "maximum": 180},
+    "relationship_improvement": {"minimum": 30, "maximum": 180}
+  },
+  "contract_monthly_quantity": {"minimum": 10, "maximum": 100}
+}

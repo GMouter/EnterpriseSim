@@ -24,6 +24,7 @@ from enterprisesim.commercial.credit_models import (
     CustomerCreditExposure,
 )
 from enterprisesim.commercial.demand_models import CompanySimulationRun
+from enterprisesim.commercial.events import customer_state_at
 from enterprisesim.commercial.health import load_health_config
 from enterprisesim.commercial.order_models import SalesOrder, SalesOrderCancellation, SalesOrderLine
 from enterprisesim.commercial.order_models import OrderRun
@@ -298,8 +299,11 @@ def _decide(
     exposure_before: Decimal,
     reservations_before: Decimal,
     proposed: Decimal,
+    event_risk: str | None = None,
+    event_restricted: bool = False,
 ) -> dict:
-    risk = override.risk_classification if override and override.risk_classification else exposure.risk_classification
+    risk = (override.risk_classification if override and override.risk_classification
+            else event_risk or exposure.risk_classification)
     if risk not in policy.risk_rules:
         raise ValueError(f"unsupported customer risk classification: {risk}")
     rule = policy.risk_rules[risk]
@@ -314,7 +318,8 @@ def _decide(
     reasons: list[str] = []
     proposed_after = exposure_before + proposed
     status = "approved"
-    restricted = override.restricted if override and override.restricted is not None else False
+    restricted = event_restricted or (
+        override.restricted if override and override.restricted is not None else False)
     action = "reject" if restricted else rule.high_risk_action
     if restricted:
         reasons.append("customer_restricted")
@@ -411,8 +416,10 @@ def _assess(
         reserved_before = totals[customer_id][1]
         exposure_before = exposure.current_gbp + exposure.overdue_1_30_gbp + exposure.overdue_31_plus_gbp + reserved_before
         customer_override = _effective_customer_override(policy, profile.code, when)
+        event_state = customer_state_at(session, demand.id, customer_id, when)
         decision_data = _decide(policy, profile, exposure, customer_override, exposure_before,
-                                reserved_before, order_data["gbp_amount"])
+                                reserved_before, order_data["gbp_amount"],
+                                event_state["credit_risk"], event_state["credit_restricted"])
         manual = session.scalar(select(CreditManualOverride).where(
             CreditManualOverride.run_id == credit_run.id,
             CreditManualOverride.order_id == order_id,
@@ -422,6 +429,16 @@ def _assess(
             decision_data["status"] = manual.status
             decision_data["reasons"] = ["manual_override"]
             decision_data["exposure_after"] = exposure_before + order_data["gbp_amount"] if manual.status == "approved" else None
+        if event_state["credit_restricted"]:
+            decision_data["status"] = "rejected"
+            decision_data["reasons"] = ["commercial_insolvency_restriction"]
+            decision_data["exposure_after"] = None
+        if prior is not None and prior.status == "approved" and (
+            event_state["credit_restricted"] or event_state["credit_risk"] != prior.risk_classification
+        ):
+            decision_data["status"] = "approved"
+            decision_data["reasons"] = ["commercial_commitment_review"]
+            decision_data["exposure_after"] = exposure_before + order_data["gbp_amount"]
         decision = CreditDecision(
             run_id=credit_run.id, order_id=order_id, customer_id=customer_id,
             decision_date=when, sequence=sequence, status=decision_data["status"],
@@ -658,7 +675,9 @@ def credit_summary(session: Session, run_name: str, as_of: date) -> dict:
         if profile is None or customer_id not in customer_names:
             raise ValueError("credit customer exposure or profile missing")
         override = _effective_customer_override(policy, profile.code, as_of)
-        risk = override.risk_classification if override and override.risk_classification else exposure.risk_classification
+        state = customer_state_at(session, demand.id, customer_id, as_of)
+        risk = (override.risk_classification if override and override.risk_classification
+                else state["credit_risk"])
         rule = policy.risk_rules[risk]
         limit = _money(
             override.credit_limit_gbp if override and override.credit_limit_gbp is not None else
@@ -687,6 +706,8 @@ def credit_summary(session: Session, run_name: str, as_of: date) -> dict:
     estimated_cost_surplus = D(0)
     uncosted_lines = 0
     uncosted_gbp_value = D(0)
+    review_required_orders: list[dict] = []
+    review_required_value = D(0)
     for order_id, data in population.items():
         decision = latest.get(order_id)
         status = decision.status if decision else "pending"
@@ -695,6 +716,18 @@ def credit_summary(session: Session, run_name: str, as_of: date) -> dict:
         values[status] += amount
         customer_id = data["customer_id"]
         customer = by_customer[customer_id]
+        state = customer_state_at(session, demand.id, customer_id, as_of)
+        if status == "approved" and (
+            state["credit_restricted"] or state["credit_risk"] != profiles[customer_id].risk
+        ):
+            review_required_value += amount
+            review_required_orders.append({
+                "order_id": order_id, "order_reference": data["order_reference"],
+                "customer_id": customer_id, "reason": (
+                    "insolvency_restriction" if state["credit_restricted"] else "credit_risk_deterioration"
+                ),
+                "outstanding_frozen_gbp": str(amount),
+            })
         customer["order_count"] += 1
         customer[f"{status}_gbp"] += amount
         if decision:
@@ -757,6 +790,11 @@ def credit_summary(session: Session, run_name: str, as_of: date) -> dict:
         "rejected_backlog_gbp": str(values["rejected"]),
         "credit_pending_backlog_gbp": str(values["pending"]),
         "active_credit_reservation_gbp": str(reservation_total),
+        "commitments_requiring_review": {
+            "order_count": len(review_required_orders),
+            "outstanding_frozen_gbp": str(review_required_value),
+            "orders": review_required_orders,
+        },
         "customer_exposure_gbp": str(total_exposure),
         "customers_exceeding_limit": over_limit,
         "overdue_receivables_gbp": str(sum((item["overdue_gbp"] for item in customers), D(0))),

@@ -4,6 +4,9 @@ import calendar
 import hashlib
 import json
 import math
+import calendar
+from collections import defaultdict
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -15,6 +18,14 @@ from sqlalchemy.orm import Session
 
 from enterprisesim.commercial.demand_config import DemandConfig
 from enterprisesim.commercial.demand_models import CompanySimulationRun, ExpectedDemand, PurchaseRequest
+from enterprisesim.commercial.event_config import CommercialEventConfig, InjectedCommercialEvent
+from enterprisesim.commercial.event_models import (
+    CommercialEvent,
+    CommercialEventRun,
+    ContractDemand,
+    CustomerStateProjection,
+)
+from enterprisesim.commercial.events import persist_event_scenario
 from enterprisesim.economics.models import EconomicObservation
 from enterprisesim.economics.store import get_run
 from enterprisesim.manufacturing.active import digest, resolve
@@ -196,7 +207,14 @@ def random_stream(seed: int, customer: str, sku: str, month: date) -> np.random.
     return np.random.default_rng(int.from_bytes(hashlib.sha256(key).digest()[:16], "big"))
 
 
-def requests_for(profile: Reference, month: date, expected: float, seed: int, config: DemandConfig) -> list[tuple[date, int]]:
+def requests_for(
+    profile: Reference,
+    month: date,
+    expected: float,
+    seed: int,
+    config: DemandConfig,
+    eligible_dates: list[date] | None = None,
+) -> list[tuple[date, int]]:
     mean = config.product_mean_order_size.get(profile.sku, config.mean_order_size[profile.product_type])
     rng = random_stream(seed, profile.customer_code, profile.sku, month)
     arrival_uniform = max(rng.random(), np.nextafter(0.0, 1.0))
@@ -208,12 +226,32 @@ def requests_for(profile: Reference, month: date, expected: float, seed: int, co
     size_rng = random_stream(seed, profile.customer_code, profile.sku + ":sizes", month)
     date_rng = random_stream(seed, profile.customer_code, profile.sku + ":dates", month)
     sizes = size_rng.geometric(1 / mean, count)
-    days = date_rng.integers(0, calendar.monthrange(month.year, month.month)[1], count)
-    return [(month + timedelta(days=int(day)), int(size)) for day, size in zip(days, sizes)]
+    if eligible_dates is None:
+        days = date_rng.integers(0, calendar.monthrange(month.year, month.month)[1], count)
+        dates = [month + timedelta(days=int(day)) for day in days]
+    elif eligible_dates:
+        indices = date_rng.integers(0, len(eligible_dates), count)
+        dates = [eligible_dates[int(index)] for index in indices]
+    else:
+        dates = []
+        sizes = []
+    return list(zip(dates, (int(size) for size in sizes)))
+
+
+def _projection_state_at(projections: list[CustomerStateProjection], when: date) -> dict:
+    keys = [(row.effective_date, row.sequence, row.id) for row in projections]
+    index = bisect_right(keys, (when, 2147483647, 2147483647)) - 1
+    if index < 0:
+        return {"activity_status": "active", "demand_multiplier": Decimal(1)}
+    row = projections[index]
+    return {"activity_status": row.activity_status, "demand_multiplier": row.demand_multiplier}
 
 
 def simulate_demand(session: Session, company_name: str, economic_name: str, run_name: str,
-                    start: date, end: date, seed: int, config: DemandConfig) -> int:
+                    start: date, end: date, seed: int, config: DemandConfig,
+                    injected_events: list[InjectedCommercialEvent] | None = None,
+                    event_seed: int | None = None,
+                    event_config: CommercialEventConfig | None = None) -> int:
     if not run_name.strip() or len(run_name) > 100 or seed < 0 or seed > 2147483647:
         raise ValueError("invalid run name or seed")
     dates = selected_months(start, end)
@@ -236,18 +274,128 @@ def simulate_demand(session: Session, company_name: str, economic_name: str, run
         session.add(run)
         session.flush()
         run_id = run.id
+        event_run_id = None
+        if injected_events is not None or event_seed is not None:
+            from enterprisesim.commercial.event_config import load_commercial_event_config
+            from enterprisesim.models import Customer, Product
+
+            event_customers = session.execute(
+                select(Customer, CustomerProfile)
+                .join(CustomerProfile, CustomerProfile.customer_id == Customer.id)
+                .where(Customer.company_id == company.id)
+                .order_by(CustomerProfile.code)
+            ).all()
+            event_products = session.execute(
+                select(Product, ProductProfile)
+                .join(ProductProfile, ProductProfile.product_id == Product.id)
+                .where(ProductProfile.active.is_(True))
+                .order_by(ProductProfile.sku)
+            ).all()
+            selected_event_config = event_config or load_commercial_event_config()
+            event_run, _ = persist_event_scenario(
+                session, run, event_customers, event_products,
+                injected_events or [], event_seed, selected_event_config,
+            )
+            event_run_id = event_run.id
+        projections_by_customer: dict[int, list[CustomerStateProjection]] = defaultdict(list)
+        if event_run_id is not None:
+            for projection in session.scalars(
+                select(CustomerStateProjection)
+                .where(CustomerStateProjection.company_run_id == run_id)
+                .order_by(CustomerStateProjection.customer_id, CustomerStateProjection.effective_date,
+                          CustomerStateProjection.sequence, CustomerStateProjection.id)
+            ):
+                projections_by_customer[projection.customer_id].append(projection)
+        reference_by_pair = {(row.customer_id, row.product_id): row for row in profiles}
         for month in dates:
             for profile in profiles:
-                expected = expected_quantity(profile, month, path[month][REGION_VARIABLE[profile.region]], config)
+                baseline_expected = expected_quantity(
+                    profile, month, path[month][REGION_VARIABLE[profile.region]], config)
+                active_dates = None
+                expected = baseline_expected
+                if event_run_id is not None:
+                    month_days = calendar.monthrange(month.year, month.month)[1]
+                    projections = projections_by_customer.get(profile.customer_id, [])
+                    active_dates = []
+                    weighted_days = 0.0
+                    for day_number in range(1, month_days + 1):
+                        day = date(month.year, month.month, day_number)
+                        state = _projection_state_at(projections, day)
+                        if state["activity_status"] == "active":
+                            active_dates.append(day)
+                            weighted_days += float(state["demand_multiplier"])
+                    expected = baseline_expected * weighted_days / month_days
                 if not math.isfinite(expected):
                     raise ValueError("expected demand is not finite")
                 session.add(ExpectedDemand(run_id=run_id, customer_id=profile.customer_id, product_id=profile.product_id,
                                            month=month, expected_quantity=expected, reference_price=profile.price))
-                for number, (request_date, quantity) in enumerate(requests_for(profile, month, expected, seed, config), 1):
+                requests = requests_for(profile, month, expected, seed, config, active_dates)
+                for number, (request_date, quantity) in enumerate(requests, 1):
                     ref = f"{month:%Y%m}-{profile.customer_code}-{profile.sku}-{number:06d}"
                     session.add(PurchaseRequest(run_id=run_id, reference=ref, customer_id=profile.customer_id,
                                                 product_id=profile.product_id, request_date=request_date,
                                                 delivery_date=request_date + timedelta(days=profile.lead_days),
                                                 quantity=quantity, reference_price=profile.price,
                                                 reference_value=profile.price * quantity))
+        if event_run_id is not None:
+            event_run = session.get(CommercialEventRun, event_run_id)
+            if event_run is None:
+                raise ValueError("commercial event run was not persisted")
+            event_records = session.scalars(select(CommercialEvent).where(
+                CommercialEvent.event_run_id == event_run.id)).all()
+            awards = {event.event_key: event for event in event_records
+                      if event.event_type == "major_contract_award"}
+            cancellations: dict[str, date] = {}
+            for event in event_records:
+                if event.event_type == "contract_cancellation":
+                    key = str(json.loads(event.parameters_json)["contract_event_id"])
+                    cancellations[key] = min(cancellations.get(key, event.effective_date), event.effective_date)
+            profiles_by_customer = {row.customer_id: row for row in profiles}
+            for event_key, award in awards.items():
+                if award.customer_id is None or award.product_id is None:
+                    raise ValueError("contract award requires a customer and product")
+                customer_profile = profiles_by_customer.get(award.customer_id)
+                reference = reference_by_pair.get((award.customer_id, award.product_id))
+                if customer_profile is None or reference is None:
+                    raise ValueError("contract award customer-product pair is not demand eligible")
+                params = json.loads(award.parameters_json)
+                monthly_quantity = float(params["monthly_quantity"])
+                last_date = min(award.end_date or end, cancellations.get(event_key, end + timedelta(days=1)) - timedelta(days=1))
+                for month in dates:
+                    month_last = month + timedelta(days=calendar.monthrange(month.year, month.month)[1] - 1)
+                    window_start = max(month, award.effective_date)
+                    window_end = min(month_last, last_date)
+                    if window_start > window_end:
+                        continue
+                    days = 0
+                    projections = projections_by_customer.get(award.customer_id, [])
+                    for day_number in range((window_end - window_start).days + 1):
+                        day = window_start + timedelta(days=day_number)
+                        if event_run_id is None or _projection_state_at(projections, day)["activity_status"] == "active":
+                            days += 1
+                    fraction = days / calendar.monthrange(month.year, month.month)[1]
+                    expected_contract_quantity = monthly_quantity * fraction
+                    session.add(ContractDemand(
+                        company_run_id=run_id, event_id=award.id, customer_id=award.customer_id,
+                        product_id=award.product_id, month=month,
+                        expected_quantity=expected_contract_quantity,
+                    ))
+                    quantity = int(Decimal(str(expected_contract_quantity)).quantize(Decimal("1")))
+                    if quantity <= 0:
+                        continue
+                    request_date = max(month, award.effective_date)
+                    product_profile = session.get(ProductProfile, award.product_id)
+                    if product_profile is None:
+                        raise ValueError("contract award product profile is missing")
+                    customer_profile_row = session.get(CustomerProfile, award.customer_id)
+                    if customer_profile_row is None:
+                        raise ValueError("contract award customer profile is missing")
+                    ref = f"{month:%Y%m}-{customer_profile_row.code}-{reference.sku}-CONTRACT-{event_key}"
+                    session.add(PurchaseRequest(
+                        run_id=run_id, reference=ref, customer_id=award.customer_id,
+                        product_id=award.product_id, request_date=request_date,
+                        delivery_date=request_date + timedelta(days=product_profile.lead_days),
+                        quantity=quantity, reference_price=reference.price,
+                        reference_value=reference.price * quantity,
+                    ))
         return run_id

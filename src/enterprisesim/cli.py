@@ -32,6 +32,9 @@ from enterprisesim.commercial.health import load_health_config, preview_health
 from enterprisesim.commercial.demand import reference_profiles, reference_summary, simulate_demand
 from enterprisesim.commercial.demand_config import load_demand_config
 from enterprisesim.commercial.demand_reports import export_requests, paired_ensemble, summary as demand_summary
+from enterprisesim.commercial.event_config import InjectedCommercialEvent, load_commercial_event_config
+from enterprisesim.commercial.events import customer_state_report, event_rows
+from enterprisesim.commercial.event_reports import compare_event_scenarios, export_events
 from enterprisesim.commercial.pricing_config import PricingConfig, load_pricing_config
 from enterprisesim.commercial.pricing import run_pricing
 from enterprisesim.commercial.pricing_reports import report as pricing_report, export as export_pricing, sensitivity
@@ -141,6 +144,41 @@ def main(argv: list[str] | None = None) -> int:
     demand.add_argument("--end", type=date.fromisoformat, required=True)
     demand.add_argument("--seed", type=int, required=True)
     demand.add_argument("--demand-config")
+    event_validate = sub.add_parser("validate-commercial-events")
+    event_validate.add_argument("--event-config")
+    event_generate = sub.add_parser("generate-commercial-events")
+    event_generate.add_argument("--economic-run", required=True)
+    event_generate.add_argument("--run", required=True)
+    event_generate.add_argument("--start", type=date.fromisoformat, required=True)
+    event_generate.add_argument("--end", type=date.fromisoformat, required=True)
+    event_generate.add_argument("--seed", type=int, required=True)
+    event_generate.add_argument("--event-seed", type=int, required=True)
+    event_generate.add_argument("--demand-config")
+    event_generate.add_argument("--event-config")
+    event_inject = sub.add_parser("inject-commercial-events")
+    event_inject.add_argument("--economic-run", required=True)
+    event_inject.add_argument("--run", required=True)
+    event_inject.add_argument("--start", type=date.fromisoformat, required=True)
+    event_inject.add_argument("--end", type=date.fromisoformat, required=True)
+    event_inject.add_argument("--seed", type=int, required=True)
+    event_inject.add_argument("--events", required=True)
+    event_inject.add_argument("--demand-config")
+    event_inject.add_argument("--event-config")
+    for command_name in ("customer-state-report", "commercial-events"):
+        event_report = sub.add_parser(command_name)
+        event_report.add_argument("--run", required=True)
+        event_report.add_argument("--as-of", type=date.fromisoformat, required=True)
+    event_export = sub.add_parser("export-commercial-events")
+    event_export.add_argument("--run", required=True)
+    event_export.add_argument("--as-of", type=date.fromisoformat, required=True)
+    event_export.add_argument("--output", required=True)
+    event_compare = sub.add_parser("compare-commercial-events")
+    for argument in (
+        "baseline-demand", "event-demand", "baseline-quotation", "event-quotation",
+        "baseline-order", "event-order", "baseline-credit", "event-credit",
+    ):
+        event_compare.add_argument("--" + argument, required=True)
+    event_compare.add_argument("--as-of", type=date.fromisoformat, required=True)
     demand_report = sub.add_parser("demand-summary")
     demand_report.add_argument("--run", required=True)
     demand_report.add_argument("--by", choices=["product", "division", "customer", "region", "facility"], required=True)
@@ -309,6 +347,37 @@ def main(argv: list[str] | None = None) -> int:
             config = load_credit_config(args.credit_config)
             print(f"Credit configuration valid: {config.version}")
             return 0
+        if args.command == "validate-commercial-events":
+            config = load_commercial_event_config(args.event_config)
+            print(f"Commercial event configuration valid: {config.version}")
+            return 0
+        event_report_commands = {
+            "customer-state-report", "commercial-events", "export-commercial-events",
+            "compare-commercial-events",
+        }
+        if args.command in event_report_commands:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command == "customer-state-report":
+                        result = customer_state_report(session, args.run, args.as_of)
+                        print(json.dumps(result, indent=2))
+                    elif args.command == "commercial-events":
+                        print(json.dumps(event_rows(session, args.run, args.as_of), indent=2))
+                    elif args.command == "export-commercial-events":
+                        count = export_events(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} commercial events.")
+                    else:
+                        result = compare_event_scenarios(
+                            session, args.baseline_demand, args.event_demand,
+                            args.baseline_quotation, args.event_quotation,
+                            args.baseline_order, args.event_order,
+                            args.baseline_credit, args.event_credit, args.as_of,
+                        )
+                        print(json.dumps(result, indent=2, allow_nan=False))
+                return 0
+            finally:
+                engine.dispose()
         credit_commands = {
             "generate-credit-snapshot", "assess-credit", "reassess-credit", "credit-summary",
             "customer-credit-exposure", "credit-reservations", "compare-credit-policies",
@@ -476,6 +545,7 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 engine.dispose()
         if args.command in {"reference-demand", "validate-reference-demand", "simulate-demand",
+                            "generate-commercial-events", "inject-commercial-events",
                             "demand-summary", "export-demand", "compare-demand"}:
             engine = make_engine(args.database_url)
             try:
@@ -495,6 +565,33 @@ def main(argv: list[str] | None = None) -> int:
                         run_id = simulate_demand(session, name, args.economic_run, args.run, args.start, args.end,
                                                  args.seed, load_demand_config(args.demand_config))
                         print(f"Saved company demand run {args.run} (id {run_id}).")
+                    elif args.command == "generate-commercial-events":
+                        run_id = simulate_demand(
+                            session, name, args.economic_run, args.run, args.start, args.end,
+                            args.seed, load_demand_config(args.demand_config),
+                            event_seed=args.event_seed,
+                            event_config=load_commercial_event_config(args.event_config),
+                        )
+                        print(json.dumps({
+                            "company_run": args.run, "run_id": run_id,
+                            "events": event_rows(session, args.run, args.end),
+                        }, indent=2))
+                    elif args.command == "inject-commercial-events":
+                        with open(args.events, encoding="utf-8") as stream:
+                            content = json.load(stream)
+                        if not isinstance(content, list):
+                            raise ValueError("event injection file must contain a JSON array")
+                        events = [InjectedCommercialEvent.model_validate(item) for item in content]
+                        run_id = simulate_demand(
+                            session, name, args.economic_run, args.run, args.start, args.end,
+                            args.seed, load_demand_config(args.demand_config),
+                            injected_events=events,
+                            event_config=load_commercial_event_config(args.event_config),
+                        )
+                        print(json.dumps({
+                            "company_run": args.run, "run_id": run_id,
+                            "events": event_rows(session, args.run, args.end),
+                        }, indent=2))
                     elif args.command == "demand-summary":
                         print(json.dumps(demand_summary(session, args.run, args.by), indent=2, allow_nan=False))
                     elif args.command == "export-demand":

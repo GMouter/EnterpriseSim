@@ -52,5 +52,6 @@ authorisation API yet.
 
 The economic environment is a separate, run-scoped module; see
 [economics](economics.md). It neither calls the journal service nor writes
-accounting exchange rates. There are no external API calls, synthetic
-transactions, valuation models, frontends, or Power BI automation.
+accounting exchange rates. There are no external API calls, synthetic accounting transactions,
+valuation models, frontends, or Power BI automation. Commercial simulation
+outputs remain explicitly separate from the accounting ledger.

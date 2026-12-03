@@ -131,3 +131,44 @@ The separate [credit control foundation](docs/credit-control.md) evaluates
 run-scoped credit decisions against explicitly synthetic, dated exposure
 snapshots. Approved orders reserve credit capacity within that credit run;
 the model does not simulate payments, invoicing, or recognised revenue.
+
+The [commercial events and customer dynamics](docs/commercial-events.md)
+module adds immutable, run-scoped commercial events and dated customer state
+projections. It can change future demand, quotation acceptance probabilities,
+and credit decisions without rewriting the shared customer master or completed
+runs. See the guide for event assumptions, explicit injection, stochastic
+generation, and matched-scenario reporting.
+
+## Matched commercial event demonstration
+
+After seeding company and manufacturing data and explicitly activating a
+manufacturing revision, the following commands reproduce a baseline/event
+comparison over the three-month commercial horizon. All generated names must
+be unused in the selected database.
+
+```powershell
+enterprisesim init-db
+enterprisesim seed
+enterprisesim seed-manufacturing
+enterprisesim activate-manufacturing --design hybrid
+enterprisesim simulate-economics --scenario baseline --run phase3b6-economics --seed 42
+enterprisesim simulate-demand --economic-run phase3b6-economics --run phase3b6-baseline --start 2026-01-01 --end 2026-03-31 --seed 42
+enterprisesim inject-commercial-events --economic-run phase3b6-economics --run phase3b6-events --start 2026-01-01 --end 2026-03-31 --seed 42 --events examples\commercial-events-q1-2026.json
+enterprisesim price-demand --demand-run phase3b6-baseline --run phase3b6-pricing-base
+enterprisesim price-demand --demand-run phase3b6-events --run phase3b6-pricing-events
+enterprisesim generate-quotations --pricing-run phase3b6-pricing-base --run phase3b6-quotes-base --horizon 2026-03-31
+enterprisesim generate-quotations --pricing-run phase3b6-pricing-events --run phase3b6-quotes-events --horizon 2026-03-31
+enterprisesim simulate-quotations --run phase3b6-quotes-base --seed 42
+enterprisesim simulate-quotations --run phase3b6-quotes-events --seed 42
+enterprisesim generate-orders --quotation-run phase3b6-quotes-base --run phase3b6-orders-base --created-through 2026-03-31
+enterprisesim generate-orders --quotation-run phase3b6-quotes-events --run phase3b6-orders-events --created-through 2026-03-31
+enterprisesim generate-credit-snapshot --name phase3b6-exposure --date 2025-12-31 --profile normal
+enterprisesim assess-credit --order-run phase3b6-orders-base --snapshot phase3b6-exposure --run phase3b6-credit-base --policy balanced --as-of 2026-03-31
+enterprisesim assess-credit --order-run phase3b6-orders-events --snapshot phase3b6-exposure --run phase3b6-credit-events --policy balanced --as-of 2026-03-31
+enterprisesim compare-commercial-events --baseline-demand phase3b6-baseline --event-demand phase3b6-events --baseline-quotation phase3b6-quotes-base --event-quotation phase3b6-quotes-events --baseline-order phase3b6-orders-base --event-order phase3b6-orders-events --baseline-credit phase3b6-credit-base --event-credit phase3b6-credit-events --as-of 2026-03-31
+```
+
+The comparison requires the same economic run, demand configuration and seed,
+quotation policy and conversion seed, and credit policy. See
+[commercial events](docs/commercial-events.md) for the assumptions and
+interpretation of its output.

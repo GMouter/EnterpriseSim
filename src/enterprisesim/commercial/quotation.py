@@ -10,8 +10,9 @@ import numpy as np
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from enterprisesim.commercial.demand_models import CompanySimulationRun, PurchaseRequest
-from enterprisesim.commercial.pricing import capture_inputs, money, observation
+from enterprisesim.commercial.demand_models import CompanySimulationRun
+from enterprisesim.commercial.events import customer_state_at
+from enterprisesim.commercial.pricing import capture_inputs, observation
 from enterprisesim.commercial.pricing_models import PriceProposal, PricingRun
 from enterprisesim.commercial.pricing_reports import results as pricing_results
 from enterprisesim.commercial.quotation_config import QuotationConfig, canonical_config
@@ -94,9 +95,13 @@ def generate(session: Session, pricing_name: str, run_name: str, horizon: date, 
                 raise ValueError("invalid market benchmark")
             # Compare unrounded synthetic GBP benchmark with the GBP-equivalent offer.
             offer_gbp = Decimal(row["gbp_equivalent_unit"])
+            customer_state = customer_state_at(
+                session, demand.id, request.customer_id, request.request_date)
             probability = acceptance_probability(float(offer_gbp / market_gbp), float(customer.price_sensitivity),
-                                                 float(product.pricing_sensitivity),
-                                                 config.relationship_by_size[customer.size],
+                                                 float(product.pricing_sensitivity) *
+                                                 float(customer_state["price_sensitivity_multiplier"]),
+                                                 config.relationship_by_size[customer.size] +
+                                                 float(customer_state["relationship_delta"]),
                                                  config.propensity_by_customer.get(customer.code, 0.0),
                                                  product.lead_days, config)
             snapshot = {
@@ -110,6 +115,8 @@ def generate(session: Session, pricing_name: str, run_name: str, horizon: date, 
                 "market_unit_gbp": str(market_gbp), "market_index": config.market_index,
                 "market_index_date": market_obs.observation_date.isoformat(),
                 "market_index_release_date": market_obs.release_date.isoformat() if market_obs.release_date else None,
+                "commercial_relationship_delta": str(customer_state["relationship_delta"]),
+                "commercial_price_sensitivity_multiplier": str(customer_state["price_sensitivity_multiplier"]),
             }
             session.add(Quotation(run_id=run.id, proposal_id=proposal.id, request_id=request.id,
                                   customer_id=request.customer_id, product_id=request.product_id,
