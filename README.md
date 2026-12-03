@@ -126,3 +126,8 @@ The separate [sales order and backlog foundation](docs/sales-orders.md)
 snapshots accepted quotations into unfulfilled orders, reports dated backlog
 and gross indicative manufacturing-resource exposure, and does not create
 revenue, fulfilment or accounting activity.
+
+The separate [credit control foundation](docs/credit-control.md) evaluates
+run-scoped credit decisions against explicitly synthetic, dated exposure
+snapshots. Approved orders reserve credit capacity within that credit run;
+the model does not simulate payments, invoicing, or recognised revenue.

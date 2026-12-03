@@ -1,16 +1,17 @@
 # Development backlog and known limitations
 
-This document records known limitations and deferred work at the Phase 3B.4
-development baseline. It is a planning aid, not a commitment to implement every
-item in the listed order.
+This document records known limitations and deferred work after Phase 3B.5.
+It is a planning aid, not a commitment to implement every item in the listed
+order.
 
 ## Current boundary
 
 The application currently models synthetic economic conditions, customer
 demand, indicative pricing, quotation conversion, accepted-quotation sales
-orders and order backlog. It does not yet model production execution,
-fulfilment, dispatch, invoices, revenue recognition, operational accounting
-or financial statements driven by simulated commercial activity.
+orders, order backlog, and run-scoped credit decisions against synthetic
+exposure snapshots. It does not yet model production execution, fulfilment,
+dispatch, invoices, revenue recognition, operational accounting or financial
+statements driven by simulated commercial activity.
 
 Economic, demand, pricing, quotation and customer-conversion assumptions are
 synthetic. They are deterministic/configurable where implemented, but are not
@@ -20,9 +21,10 @@ accounting results.
 
 ## Deferred functional work
 
-- **Credit workflow:** implement explicit approval decisions, exposure
-  controls and appropriate dated lifecycle reporting. Orders currently start
-  pending approval; the application does not make credit decisions.
+- **Commercial events and customer dynamics:** add run-scoped dated events,
+  effective-dated customer state projections, and validated deterministic and
+  stochastic event scenarios. Current customer dynamics are fixed by the
+  commercial master data and configuration.
 - **Production and inventory execution:** introduce inventory availability,
   production scheduling, work execution, yield/scrap, stock movements and
   goods dispatch only after the required operational rules and validations are
@@ -34,6 +36,10 @@ accounting results.
   before introducing operational journals, invoicing, revenue recognition,
   receivables, cash receipts or accounting FX movements. Preserve the existing
   opening balances and opening receivables reconciliation.
+- **Credit exposure continuity:** replace synthetic demonstration snapshots
+  with simulated receivables only when a continuous payment and accounting
+  history exists. Reservation-to-receivables transfers must be atomic to
+  prevent double-counting.
 - **Commercial response realism:** review the synthetic conversion and
   response-time assumptions when calibration evidence is available. Do not
   describe the current model as observed customer behaviour.
@@ -61,8 +67,8 @@ accounting results.
 
 ## Baseline verification
 
-At baseline establishment, the reported full test suite is 114 passing tests.
-The SQLite database is at Alembic head `7a18c6c8df3c`, and the opening balance
-sheet and opening receivables reconcile. These results should be re-run when
-the code or schema changes; they are not guarantees about another database or
-runtime environment.
+After Phase 3B.5, the full SQLite test suite reports 120 passing tests and the
+database is at Alembic head `f57ac81a6b3b`. The opening balance sheet and
+receivables still reconcile; the original opening journal remains unchanged.
+These results should be re-run when code or schema changes and are not
+guarantees about another database or runtime environment.

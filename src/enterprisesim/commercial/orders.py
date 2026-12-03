@@ -215,8 +215,9 @@ def cancel_order_line(session: Session, run_name: str, order_reference: str, sku
         outstanding = line.ordered_quantity - cancelled
         if quantity > outstanding:
             raise ValueError("cancellation exceeds outstanding order quantity")
-        session.add(SalesOrderCancellation(order_line_id=line.id, event_date=when,
-                                           quantity=quantity, reason=reason))
+        cancellation = SalesOrderCancellation(order_line_id=line.id, event_date=when,
+                                              quantity=quantity, reason=reason)
+        session.add(cancellation)
         line_items = session.scalars(select(SalesOrderLine).where(SalesOrderLine.order_id == order.id)).all()
         remaining = 0
         for item in line_items:
@@ -228,6 +229,9 @@ def cancel_order_line(session: Session, run_name: str, order_reference: str, sku
             remaining += item.ordered_quantity - cancelled_units
         order.commercial_status = "cancelled" if remaining == 0 else "open"
         session.flush()
+        from enterprisesim.commercial.credit import release_reservations_for_cancellation
+
+        release_reservations_for_cancellation(session, order, cancellation)
 
 
 def set_credit_status(session: Session, run_name: str, order_reference: str,

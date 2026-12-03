@@ -12,6 +12,7 @@ import enterprisesim.commercial.demand_models
 import enterprisesim.commercial.pricing_models
 import enterprisesim.commercial.quotation_models
 import enterprisesim.commercial.order_models
+import enterprisesim.commercial.credit_models
 
 config = context.config
 target_metadata = Base.metadata

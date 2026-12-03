@@ -1,0 +1,44 @@
+{
+  "version": "2026-12-03.1",
+  "maximum_snapshot_age_days": 365,
+  "synthetic_max_overdue_days_by_profile": {
+    "healthy": 45,
+    "normal": 75,
+    "distressed": 120
+  },
+  "policies": {
+    "conservative": {
+      "name": "conservative",
+      "version": "credit-conservative-v1",
+      "customer_limit_multiplier": 0.85,
+      "risk_rules": {
+        "low": {"credit_limit_multiplier": 1.0, "max_utilisation": 0.80, "max_overdue_ratio": 0.10, "max_overdue_invoice_age_days": 30, "high_risk_action": "allow", "manual_review_threshold_gbp": 50000.00},
+        "medium": {"credit_limit_multiplier": 0.85, "max_utilisation": 0.75, "max_overdue_ratio": 0.08, "max_overdue_invoice_age_days": 30, "high_risk_action": "allow", "manual_review_threshold_gbp": 40000.00},
+        "high": {"credit_limit_multiplier": 0.65, "max_utilisation": 0.60, "max_overdue_ratio": 0.05, "max_overdue_invoice_age_days": 15, "high_risk_action": "reject", "manual_review_threshold_gbp": 25000.00}
+      },
+      "customer_overrides": []
+    },
+    "balanced": {
+      "name": "balanced",
+      "version": "credit-balanced-v1",
+      "customer_limit_multiplier": 1.0,
+      "risk_rules": {
+        "low": {"credit_limit_multiplier": 1.10, "max_utilisation": 0.95, "max_overdue_ratio": 0.30, "max_overdue_invoice_age_days": 90, "high_risk_action": "allow", "manual_review_threshold_gbp": 150000.00},
+        "medium": {"credit_limit_multiplier": 1.0, "max_utilisation": 0.90, "max_overdue_ratio": 0.25, "max_overdue_invoice_age_days": 75, "high_risk_action": "allow", "manual_review_threshold_gbp": 125000.00},
+        "high": {"credit_limit_multiplier": 0.80, "max_utilisation": 0.75, "max_overdue_ratio": 0.15, "max_overdue_invoice_age_days": 45, "high_risk_action": "hold", "manual_review_threshold_gbp": 75000.00}
+      },
+      "customer_overrides": []
+    },
+    "growth": {
+      "name": "growth",
+      "version": "credit-growth-v1",
+      "customer_limit_multiplier": 1.20,
+      "risk_rules": {
+        "low": {"credit_limit_multiplier": 1.25, "max_utilisation": 1.0, "max_overdue_ratio": 0.50, "max_overdue_invoice_age_days": 180, "high_risk_action": "allow", "manual_review_threshold_gbp": 300000.00},
+        "medium": {"credit_limit_multiplier": 1.15, "max_utilisation": 0.98, "max_overdue_ratio": 0.45, "max_overdue_invoice_age_days": 150, "high_risk_action": "allow", "manual_review_threshold_gbp": 250000.00},
+        "high": {"credit_limit_multiplier": 1.0, "max_utilisation": 0.90, "max_overdue_ratio": 0.35, "max_overdue_invoice_age_days": 120, "high_risk_action": "hold", "manual_review_threshold_gbp": 150000.00}
+      },
+      "customer_overrides": []
+    }
+  }
+}

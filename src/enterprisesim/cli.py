@@ -43,6 +43,24 @@ from enterprisesim.commercial.orders import generate_orders, cancel_order_line
 from enterprisesim.commercial.order_reports import (backlog_summary, capacity_exposure, export_orders,
                                                        export_order_lines, export_order_events,
                                                        compare_order_strategies)
+from enterprisesim.commercial.credit_config import load_credit_config
+from enterprisesim.commercial.credit_models import CreditExposureSnapshot, CreditRun
+from enterprisesim.commercial.order_models import OrderRun
+from enterprisesim.commercial.credit import (
+    add_manual_override,
+    assess_credit,
+    compare_credit_policies,
+    compare_exposure_profiles,
+    credit_summary,
+    customer_exposure_report,
+    export_credit_decisions,
+    export_credit_events,
+    export_credit_overrides,
+    export_credit_reservations,
+    export_customer_exposures,
+    generate_demonstration_snapshot,
+    reservation_rows,
+)
 from enterprisesim.manufacturing.seed import seed_manufacturing
 from enterprisesim.manufacturing.reports import centre_capacity, export_master_data, production_cost, validate_master_data
 from enterprisesim.manufacturing.models import ProductProfile, WorkCentre, WorkforcePlan, CostCentre, FactoryProfile, CustomerProfile, SupplierMaterial, Material
@@ -206,6 +224,57 @@ def main(argv: list[str] | None = None) -> int:
     ocmp.add_argument("--higher-run", required=True)
     ocmp.add_argument("--start-seed", type=int, default=0)
     ocmp.add_argument("--count", type=int, default=30)
+    credit_validate = sub.add_parser("validate-credit-config")
+    credit_validate.add_argument("--credit-config")
+    credit_snapshot = sub.add_parser("generate-credit-snapshot")
+    credit_snapshot.add_argument("--company")
+    credit_snapshot.add_argument("--name", required=True)
+    credit_snapshot.add_argument("--date", type=date.fromisoformat, required=True)
+    credit_snapshot.add_argument("--profile", choices=["healthy", "normal", "distressed"], required=True)
+    credit_snapshot.add_argument("--reference-amount-gbp", type=Decimal, default=Decimal("12000000.00"))
+    credit_snapshot.add_argument("--credit-config")
+    credit_assess = sub.add_parser("assess-credit")
+    credit_assess.add_argument("--order-run", required=True)
+    credit_assess.add_argument("--snapshot", required=True)
+    credit_assess.add_argument("--run", required=True)
+    credit_assess.add_argument("--policy", choices=["conservative", "balanced", "growth"], required=True)
+    credit_assess.add_argument("--as-of", type=date.fromisoformat, required=True)
+    credit_assess.add_argument("--credit-config")
+    credit_reassess = sub.add_parser("reassess-credit")
+    credit_reassess.add_argument("--run", required=True)
+    credit_reassess.add_argument("--as-of", type=date.fromisoformat, required=True)
+    credit_reassess.add_argument("--credit-config")
+    for command_name in ("credit-summary", "customer-credit-exposure", "credit-reservations"):
+        credit_report = sub.add_parser(command_name)
+        credit_report.add_argument("--run", required=True)
+        credit_report.add_argument("--as-of", type=date.fromisoformat, required=True)
+    credit_compare = sub.add_parser("compare-credit-policies")
+    credit_compare.add_argument("--order-run", required=True)
+    credit_compare.add_argument("--snapshot", required=True)
+    credit_compare.add_argument("--as-of", type=date.fromisoformat, required=True)
+    credit_compare.add_argument("--run-prefix", default="credit-compare")
+    credit_compare.add_argument("--policies", nargs="+", choices=["conservative", "balanced", "growth"])
+    credit_compare.add_argument("--credit-config")
+    profile_compare = sub.add_parser("compare-credit-profiles")
+    profile_compare.add_argument("--order-run", required=True)
+    profile_compare.add_argument("--snapshots", nargs="+", required=True)
+    profile_compare.add_argument("--as-of", type=date.fromisoformat, required=True)
+    profile_compare.add_argument("--policy", choices=["conservative", "balanced", "growth"], default="balanced")
+    profile_compare.add_argument("--run-prefix", default="credit-profile")
+    profile_compare.add_argument("--credit-config")
+    credit_override = sub.add_parser("manual-credit-override")
+    credit_override.add_argument("--run", required=True)
+    credit_override.add_argument("--order", required=True)
+    credit_override.add_argument("--status", choices=["approved", "held", "rejected"], required=True)
+    credit_override.add_argument("--date", type=date.fromisoformat, required=True)
+    credit_override.add_argument("--authorized-by", required=True)
+    credit_override.add_argument("--reason", required=True)
+    for command_name in ("export-credit-decisions", "export-customer-exposures",
+                         "export-credit-reservations", "export-credit-events", "export-credit-overrides"):
+        credit_export = sub.add_parser(command_name)
+        credit_export.add_argument("--run", required=True)
+        credit_export.add_argument("--as-of", type=date.fromisoformat, required=True)
+        credit_export.add_argument("--output", required=True)
     sub.add_parser("seed-opening-receivables")
     sub.add_parser("reconcile-opening-receivables")
     health = sub.add_parser("compare-receivables-health")
@@ -236,6 +305,86 @@ def main(argv: list[str] | None = None) -> int:
             config = load_quotation_config(args.quotation_config)
             print(f"Quotation configuration valid: {config.version}")
             return 0
+        if args.command == "validate-credit-config":
+            config = load_credit_config(args.credit_config)
+            print(f"Credit configuration valid: {config.version}")
+            return 0
+        credit_commands = {
+            "generate-credit-snapshot", "assess-credit", "reassess-credit", "credit-summary",
+            "customer-credit-exposure", "credit-reservations", "compare-credit-policies",
+            "compare-credit-profiles", "manual-credit-override", "export-credit-decisions",
+            "export-customer-exposures", "export-credit-reservations", "export-credit-events",
+            "export-credit-overrides",
+        }
+        if args.command in credit_commands:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command == "generate-credit-snapshot":
+                        company_name = args.company or load_config(args.config).name
+                        result = generate_demonstration_snapshot(
+                            session, company_name, args.name, args.date, args.profile,
+                            args.reference_amount_gbp, load_credit_config(args.credit_config))
+                        print(json.dumps(result, indent=2))
+                    elif args.command == "assess-credit":
+                        result = assess_credit(
+                            session, args.order_run, args.snapshot, args.run, args.policy,
+                            args.as_of, load_credit_config(args.credit_config))
+                        print(json.dumps(result, indent=2))
+                    elif args.command == "reassess-credit":
+                        run = session.scalar(select(CreditRun).where(CreditRun.name == args.run))
+                        if run is None:
+                            raise ValueError(f"credit run not found: {args.run}")
+                        order_run = session.get(OrderRun, run.order_run_id)
+                        snapshot = session.get(CreditExposureSnapshot, run.snapshot_id)
+                        if order_run is None or snapshot is None:
+                            raise ValueError("credit run inputs are missing")
+                        order_run_name, snapshot_name, policy_name, run_name = (
+                            order_run.name, snapshot.name, run.policy_name, run.name)
+                        session.commit()
+                        result = assess_credit(
+                            session, order_run_name, snapshot_name, run_name,
+                            policy_name, args.as_of, load_credit_config(args.credit_config), reassess=True)
+                        print(json.dumps(result, indent=2))
+                    elif args.command == "credit-summary":
+                        print(json.dumps(credit_summary(session, args.run, args.as_of), indent=2))
+                    elif args.command == "customer-credit-exposure":
+                        print(json.dumps(customer_exposure_report(session, args.run, args.as_of), indent=2))
+                    elif args.command == "credit-reservations":
+                        print(json.dumps(reservation_rows(session, args.run, args.as_of), indent=2))
+                    elif args.command == "compare-credit-policies":
+                        result = compare_credit_policies(
+                            session, args.order_run, args.snapshot, args.as_of,
+                            args.policies, args.run_prefix, load_credit_config(args.credit_config))
+                        print(json.dumps(result, indent=2))
+                    elif args.command == "compare-credit-profiles":
+                        result = compare_exposure_profiles(
+                            session, args.order_run, args.snapshots, args.as_of,
+                            args.policy, args.run_prefix, load_credit_config(args.credit_config))
+                        print(json.dumps(result, indent=2))
+                    elif args.command == "manual-credit-override":
+                        result = add_manual_override(
+                            session, args.run, args.order, args.status, args.date,
+                            args.authorized_by, args.reason)
+                        print(json.dumps(result, indent=2))
+                    elif args.command == "export-credit-decisions":
+                        count = export_credit_decisions(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} credit decisions.")
+                    elif args.command == "export-customer-exposures":
+                        count = export_customer_exposures(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} customer exposure rows.")
+                    elif args.command == "export-credit-reservations":
+                        count = export_credit_reservations(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} active credit reservations.")
+                    elif args.command == "export-credit-overrides":
+                        count = export_credit_overrides(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} authorised credit overrides.")
+                    else:
+                        count = export_credit_events(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} credit reservation events.")
+                return 0
+            finally:
+                engine.dispose()
         if args.command in {"generate-orders", "order-summary", "backlog-report", "order-intake-report",
                             "backlog-capacity", "cancel-order", "export-sales-orders", "export-order-lines",
                             "export-order-events", "compare-order-strategies"}:
