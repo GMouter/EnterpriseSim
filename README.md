@@ -2,9 +2,10 @@
 
 EnterpriseSim models Meridian Industrial Systems Ltd and currently simulates
 synthetic economic conditions, customer demand, pricing, quotations, sales
-orders and order backlog. Production, fulfilment and operational accounting
-remain under development; the current simulation does not generate production
-activity, dispatches, recognised revenue or operational accounting entries.
+orders and order backlog. It also provides a synthetic 2021 opening inventory
+subledger and isolated inventory movement services. The current simulation
+does not execute production, fulfilment, dispatch, recognised revenue or
+operational accounting.
 
 ## Requirements and setup
 
@@ -138,6 +139,29 @@ projections. It can change future demand, quotation acceptance probabilities,
 and credit decisions without rewriting the shared customer master or completed
 runs. See the guide for event assumptions, explicit injection, stochastic
 generation, and matched-scenario reporting.
+
+The [inventory foundation](docs/inventory.md) adds logical warehouses and
+locations, item-level inventory masters, a synthetic opening subledger dated
+1 January 2021, legacy WIP batches, weighted-average movement services,
+reservations and as-of reports. Opening stock is not available to 2026
+commercial runs; no intervening procurement/production history, production
+execution, fulfilment or inventory journals are simulated.
+
+After seeding company and manufacturing masters and explicitly activating a
+manufacturing revision, reproduce the opening inventory subledger and reports:
+
+```powershell
+.\.venv\Scripts\python.exe -m enterprisesim.cli init-db
+.\.venv\Scripts\python.exe -m enterprisesim.cli seed
+.\.venv\Scripts\python.exe -m enterprisesim.cli seed-manufacturing
+.\.venv\Scripts\python.exe -m enterprisesim.cli activate-manufacturing --design hybrid
+.\.venv\Scripts\python.exe -m enterprisesim.cli seed-opening-inventory
+.\.venv\Scripts\python.exe -m enterprisesim.cli reconcile-opening-inventory
+.\.venv\Scripts\python.exe -m enterprisesim.cli inventory-balance --run opening-2021 --as-of 2021-01-01
+.\.venv\Scripts\python.exe -m enterprisesim.cli inventory-valuation --run opening-2021 --as-of 2021-01-01
+.\.venv\Scripts\python.exe -m enterprisesim.cli inventory-wip --run opening-2021 --as-of 2021-01-01
+.\.venv\Scripts\python.exe -m enterprisesim.cli export-inventory --run opening-2021 --as-of 2021-01-01 --output inventory-opening.csv
+```
 
 ## Matched commercial event demonstration
 

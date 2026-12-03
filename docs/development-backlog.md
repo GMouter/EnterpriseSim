@@ -1,6 +1,6 @@
 # Development backlog and known limitations
 
-This document records known limitations and deferred work after Phase 3B.6.
+This document records known limitations and deferred work after Phase 3C.1.
 It is a planning aid, not a commitment to implement every item in the listed
 order.
 
@@ -9,7 +9,8 @@ order.
 The application currently models synthetic economic conditions, customer
 demand, indicative pricing, quotation conversion, accepted-quotation sales
 orders, order backlog, run-scoped credit decisions against synthetic exposure
-snapshots, and dated run-scoped commercial events/customer-state projections.
+snapshots, dated run-scoped commercial events/customer-state projections, and
+a synthetic 2021 inventory opening subledger with isolated movement services.
 It does not yet model production execution, fulfilment, dispatch, invoices,
 revenue recognition, operational accounting or financial statements driven by
 simulated commercial activity.
@@ -30,10 +31,15 @@ accounting results.
   durations and impacts are illustrative assumptions, not empirically
   calibrated behavior. Define suitable evidence and validation before
   presenting event scenarios as forecasts.
-- **Production and inventory execution:** introduce inventory availability,
-  production scheduling, work execution, yield/scrap, stock movements and
-  goods dispatch only after the required operational rules and validations are
-  defined.
+- **Inventory continuity and production execution:** connect inventory
+  movement services to a continuous procurement/production history before
+  making 2021 stock available in later periods. Add production scheduling,
+  material consumption, yield/scrap and dispatch only after their operational
+  rules and accounting treatment are defined.
+- **Inventory costing integration:** validate receipt provenance, lot/batch
+  rules, cost adjustments and reservation-to-issue lifecycle against
+  operational workflows. The current weighted-average implementation is a
+  movement foundation, not a complete cost accounting model.
 - **Order fulfilment:** record partial and complete fulfilment, actual
   delivery dates, cancellations and amendments with auditable event histories.
   The current order foundation deliberately generates no fulfilment events.
@@ -86,3 +92,9 @@ balanced by GBP 32,000,000 liabilities and GBP 20,000,000 equity, and 150
 opening receivables reconciling to GBP 12,000,000. The event integration tests
 confirm no journal additions. These are local results for this revision, not
 guarantees about another database or runtime environment.
+
+Phase 3C.1 adds the inventory schema, synthetic 2021 opening stock, explicit
+legacy-unallocated WIP batches, weighted-average movement/reservation
+services, and dated inventory reports. Final verification results for this
+phase are recorded in the completion summary and should be refreshed whenever
+the schema or inventory behavior changes.

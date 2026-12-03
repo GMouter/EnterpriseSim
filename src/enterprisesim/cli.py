@@ -35,6 +35,15 @@ from enterprisesim.commercial.demand_reports import export_requests, paired_ense
 from enterprisesim.commercial.event_config import InjectedCommercialEvent, load_commercial_event_config
 from enterprisesim.commercial.events import customer_state_report, event_rows
 from enterprisesim.commercial.event_reports import compare_event_scenarios, export_events
+from enterprisesim.inventory.service import OPENING_RUN_KEY, seed_opening_inventory
+from enterprisesim.inventory.reports import (
+    export_inventory,
+    inventory_balance_report,
+    inventory_location_report,
+    inventory_valuation_report,
+    inventory_wip_report,
+    reconcile_opening_inventory,
+)
 from enterprisesim.commercial.pricing_config import PricingConfig, load_pricing_config
 from enterprisesim.commercial.pricing import run_pricing
 from enterprisesim.commercial.pricing_reports import report as pricing_report, export as export_pricing, sensitivity
@@ -324,6 +333,20 @@ def main(argv: list[str] | None = None) -> int:
     master_export.add_argument("--output", required=True)
     master_export.add_argument("--kind", choices=["products", "materials", "customers", "suppliers", "supplier-materials",
                                                    "workforce", "bom", "routings", "work-centres"], default="products")
+    sub.add_parser("seed-opening-inventory")
+    sub.add_parser("reconcile-opening-inventory")
+    inventory_balance = sub.add_parser("inventory-balance")
+    inventory_balance.add_argument("--run", default=OPENING_RUN_KEY)
+    inventory_balance.add_argument("--as-of", type=date.fromisoformat, required=True)
+    sub.add_parser("inventory-locations")
+    for command_name in ("inventory-valuation", "inventory-wip"):
+        inventory_report = sub.add_parser(command_name)
+        inventory_report.add_argument("--run", default=OPENING_RUN_KEY)
+        inventory_report.add_argument("--as-of", type=date.fromisoformat, required=True)
+    inventory_export = sub.add_parser("export-inventory")
+    inventory_export.add_argument("--run", default=OPENING_RUN_KEY)
+    inventory_export.add_argument("--as-of", type=date.fromisoformat, required=True)
+    inventory_export.add_argument("--output", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "init-db":
@@ -484,6 +507,33 @@ def main(argv: list[str] | None = None) -> int:
                         result = compare_order_strategies(
                             session, args.reference_run, args.higher_run, args.start_seed, args.count)
                         print(json.dumps(result, indent=2, allow_nan=False))
+                return 0
+            finally:
+                engine.dispose()
+        if args.command in {
+            "seed-opening-inventory", "reconcile-opening-inventory", "inventory-balance",
+            "inventory-locations", "inventory-valuation", "inventory-wip", "export-inventory",
+        }:
+            config = load_config(args.config)
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command == "seed-opening-inventory":
+                        result = seed_opening_inventory(session, config.name)
+                        print(json.dumps(result, indent=2))
+                    elif args.command == "reconcile-opening-inventory":
+                        print(json.dumps(reconcile_opening_inventory(session, config.name), indent=2))
+                    elif args.command == "inventory-balance":
+                        print(json.dumps(inventory_balance_report(session, args.run, args.as_of), indent=2))
+                    elif args.command == "inventory-locations":
+                        print(json.dumps(inventory_location_report(session), indent=2))
+                    elif args.command == "inventory-valuation":
+                        print(json.dumps(inventory_valuation_report(session, args.run, args.as_of), indent=2))
+                    elif args.command == "inventory-wip":
+                        print(json.dumps(inventory_wip_report(session, args.run, args.as_of), indent=2))
+                    else:
+                        count = export_inventory(session, args.run, args.as_of, args.output)
+                        print(f"Exported {count} inventory location rows to {args.output}.")
                 return 0
             finally:
                 engine.dispose()

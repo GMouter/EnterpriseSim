@@ -13,9 +13,12 @@ claim of IFRS compliance. In particular:
 - The opening figures are taken as given net carrying amounts. There is no
   evidence of historical cost, accumulated depreciation, impairment, useful
   lives or detailed asset registers.
-- There are no valuation, revenue recognition, inventory costing, tax,
+- There is no operational revenue recognition, inventory accounting, tax,
   deferred tax, lease, pension, consolidation, impairment, foreign-currency
-  revaluation, cash-flow statement, disclosure or period-close calculations.
+  revaluation, cash-flow statement, disclosure or period-close calculation.
+  The separate inventory foundation provides synthetic opening detail and
+  non-posting weighted-average movement services; it is not an IFRS inventory
+  valuation or operational journal integration.
 - GBP is the specified reporting currency; EUR and USD are supported as
   master-data currency codes only. No exchange rates or transaction currency
   amounts are invented and there is no conversion or gain/loss posting.

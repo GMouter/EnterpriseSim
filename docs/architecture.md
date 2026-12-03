@@ -39,8 +39,11 @@ authorisation API yet.
 
 - Sales and procurement can provide source documents and explicit references,
   dates, period IDs, and balanced reporting-currency posting lines.
-- Production and inventory can add quantities, costing and movements without
-  treating these account balances as item-level stock records.
+- The inventory package separates dated stock quantities, weighted-average
+  carrying value, warehouse locations and reservations from the general ledger.
+  Its opening subledger reconciles to existing controls without reposting the
+  opening journal; its movement service is run-scoped and currently writes no
+  accounting entries.
 - FX processing can supply sourced exchange rates and translated journal amounts;
   no automatic conversion exists here.
 - Future simulation and forecasting can read validated configuration, explicitly
@@ -55,3 +58,8 @@ The economic environment is a separate, run-scoped module; see
 accounting exchange rates. There are no external API calls, synthetic accounting transactions,
 valuation models, frontends, or Power BI automation. Commercial simulation
 outputs remain explicitly separate from the accounting ledger.
+
+The inventory foundation provides a synthetic 2021 snapshot and controlled
+movement APIs, not continuous stock continuity into 2026. See
+[inventory](inventory.md) for allocation provenance, WIP limitations,
+weighted-average rules, as-of semantics and reproduction commands.

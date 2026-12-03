@@ -14,6 +14,7 @@ import enterprisesim.commercial.quotation_models
 import enterprisesim.commercial.order_models
 import enterprisesim.commercial.credit_models
 import enterprisesim.commercial.event_models
+import enterprisesim.inventory.models
 
 config = context.config
 target_metadata = Base.metadata

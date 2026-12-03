@@ -57,3 +57,17 @@ dated projected customer state, and incremental contract demand. They do not
 add accounting journals or mutate customer master rows. See
 [commercial events](commercial-events.md) for state transitions, reports, and
 synthetic assumptions.
+
+Phase 3C.1 adds `inventory_items`, `inventory_warehouses`,
+`inventory_locations`, `inventory_runs`, `inventory_balances`,
+`inventory_location_balances`, `inventory_movements`,
+`inventory_reservations`, `inventory_reservation_events` and
+`inventory_wip_batches`. The inventory item table reuses material and product
+masters, stores a specific control-account mapping and distinguishes fractional
+from countable units. Each inventory balance is a run/item/facility
+weighted-average pool; physical location quantities are stored separately.
+Movements and reservation events are dated, uniquely keyed and immutable
+through the service boundary. The canonical 2021 run is isolated from empty
+operational/demonstration runs and does not update journal lines. See
+[inventory](inventory.md) for the allocation method, temporal boundary,
+control reconciliation and movement semantics.
