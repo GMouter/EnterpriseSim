@@ -154,6 +154,13 @@ outcomes, and atomic receipts into isolated operational inventory runs. It
 does not reuse 2021 opening stock for 2026 or create supplier invoices,
 accounts payable, cash flows, or accounting journals.
 
+The [MRP planning foundation](docs/mrp.md) creates dated, run-scoped material
+requirements from credit-approved sales orders, nets available stock and
+dated procurement supply, and can release material proposals as procurement
+requisitions. Its production quantities and hours are indicative plans only:
+it does not schedule or execute production, consume stock, reserve capacity,
+or create accounting entries.
+
 After initializing and seeding the company, manufacturing and inventory
 masters, then create a 2026 economic run and the matched Q1 policy comparison.
 The inventory seeding step creates the canonical 2021 opening ledger but the

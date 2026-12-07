@@ -72,3 +72,11 @@ purchase orders, cancellation events, receipts, and inventory postings remain
 run-scoped/auditable. Receipt carrying values are not journaled. See
 [procurement](procurement.md) for pricing, FX, ownership, synthetic outcomes,
 and lifecycle limitations.
+
+The MRP package consumes dated order, credit, manufacturing, inventory, and
+optional procurement snapshots without changing their source records. It
+fingerprints inputs and creates immutable demand/material/operation plans.
+Positive material proposals can be released atomically as requisitions through
+the procurement service, but do not reserve inventory or execute production.
+See [MRP](mrp.md) for as-of rules, netting, assumptions, and the matched
+demonstration workflow.

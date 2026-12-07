@@ -1,6 +1,6 @@
 # Development backlog and known limitations
 
-This document records known limitations and deferred work after Phase 3C.2.
+This document records known limitations and deferred work after Phase 3C.3.
 It is a planning aid, not a commitment to implement every item in the listed
 order.
 
@@ -10,9 +10,9 @@ The application currently models synthetic economic conditions, customer
 demand, indicative pricing, quotation conversion, accepted-quotation sales
 orders, order backlog, run-scoped credit decisions against synthetic exposure
 snapshots, dated run-scoped commercial events/customer-state projections, and
-a synthetic 2021 inventory opening subledger, and run-scoped supplier
-procurement with isolated physical-receipt services. It does not yet model
-production execution, fulfilment, dispatch, supplier invoices,
+a synthetic 2021 inventory opening subledger, run-scoped supplier procurement
+with isolated physical-receipt services, and dated run-scoped MRP planning. It
+does not yet model production execution, fulfilment, dispatch, supplier invoices,
 revenue recognition, operational accounting or financial statements driven by
 simulated commercial activity.
 
@@ -52,8 +52,17 @@ accounting results.
   an explicitly synthetic physical-receipt valuation convention only.
 - **Procurement continuity:** connect requisitions to continuous material
   planning and production consumption before using received stock to support
-  manufacturing or customer fulfillment. The Q1 procurement demonstration is
-  isolated and does not continue the opening 2021 subledger.
+  manufacturing or customer fulfillment. MRP now proposes dated requirements
+  and can release material requisitions, but the Q1 procurement demonstration
+  is isolated and does not continue the opening 2021 subledger.
+- **Production execution and capacity leveling:** MRP provides indicative
+  weekly production and operation requirements only. Define finite-capacity
+  scheduling, work-center calendars, labor allocation, production orders,
+  material issues, output/yield capture, and WIP accounting before execution.
+- **MRP policy calibration:** safety stock, batch/lot sizing, critical-material
+  categories, and synthetic inventory demonstration factors are illustrative.
+  Calibrate these against governed operating data before using plans as
+  forecasts or purchasing authority.
 - **Order fulfilment:** record partial and complete fulfilment, actual
   delivery dates, cancellations and amendments with auditable event histories.
   The current order foundation deliberately generates no fulfilment events.
@@ -117,3 +126,9 @@ Phase 3C.2 adds supplier commercial profiles and discounts, purchasing runs,
 requisitions and selection, purchase orders and events, deterministic delivery
 simulation, and atomic inventory receipts. Verification of this phase must be
 rerun for the final revision; no prior baseline result applies to later edits.
+
+Phase 3C.3 adds dated, run-scoped MRP snapshots and atomic release of material
+proposals to procurement requisitions. Planning, matched stock scenarios,
+procurement receipt netting, and requisition release must be reverified against
+the current database revision; no completed test or migration results are
+asserted here.

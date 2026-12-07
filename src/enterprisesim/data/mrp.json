@@ -1,0 +1,23 @@
+{
+  "version": "mrp-demo-v1",
+  "planning_bucket": "week_monday",
+  "default_safety_stock_multiplier": "1.0",
+  "default_minimum_order_quantity": "0",
+  "default_order_increment": "1",
+  "critical_material_categories": ["Steel", "Aluminium", "Castings"],
+  "item_overrides": {
+    "MAT-001": {
+      "safety_stock_multiplier": "1.5",
+      "minimum_order_quantity": "25",
+      "order_increment": "5"
+    },
+    "MAT-002": {
+      "safety_stock_multiplier": "1.25",
+      "minimum_order_quantity": "20",
+      "order_increment": "5"
+    }
+  },
+  "critical_material_multiplier": "1.5",
+  "late_supply_days_threshold": 14,
+  "maximum_horizon_days": 365
+}

@@ -64,6 +64,9 @@ from enterprisesim.procurement.reports import (
     supplier_performance_report,
     supplier_profile_report,
 )
+from enterprisesim.mrp.config import load_mrp_config
+from enterprisesim.mrp.service import plan_mrp, release_mrp_requisitions
+from enterprisesim.mrp.reports import compare_mrp_runs, export_mrp, mrp_report
 from enterprisesim.commercial.pricing_config import PricingConfig, load_pricing_config
 from enterprisesim.commercial.pricing import run_pricing
 from enterprisesim.commercial.pricing_reports import report as pricing_report, export as export_pricing, sensitivity
@@ -434,6 +437,36 @@ def main(argv: list[str] | None = None) -> int:
     procurement_demo.add_argument("--economic-run", required=True)
     procurement_demo.add_argument("--run-prefix", default="procurement-demo")
     procurement_demo.add_argument("--procurement-config")
+    mrp_config = sub.add_parser("validate-mrp-config")
+    mrp_config.add_argument("--mrp-config")
+    mrp_plan = sub.add_parser("plan-mrp")
+    mrp_plan.add_argument("--run", required=True)
+    mrp_plan.add_argument("--order-run", required=True)
+    mrp_plan.add_argument("--credit-run", required=True)
+    mrp_plan.add_argument("--inventory-run", required=True)
+    mrp_plan.add_argument("--procurement-run")
+    mrp_plan.add_argument("--as-of", type=date.fromisoformat, required=True)
+    mrp_plan.add_argument("--horizon", type=date.fromisoformat, required=True)
+    mrp_plan.add_argument("--mrp-config")
+    mrp_report_parser = sub.add_parser("mrp-report")
+    mrp_report_parser.add_argument("--run", required=True)
+    mrp_release = sub.add_parser("release-mrp-requisitions")
+    mrp_release.add_argument("--run", required=True)
+    mrp_release.add_argument("--procurement-run", required=True)
+    mrp_release.add_argument("--release-date", type=date.fromisoformat, required=True)
+    mrp_compare = sub.add_parser("compare-mrp-runs")
+    mrp_compare.add_argument("--runs", nargs="+", required=True)
+    mrp_export = sub.add_parser("export-mrp")
+    mrp_export.add_argument("--run", required=True)
+    mrp_export.add_argument("--output-prefix", required=True)
+    mrp_demo = sub.add_parser("run-mrp-demo")
+    mrp_demo.add_argument("--order-run", default="phase3b6-demo-orders-base")
+    mrp_demo.add_argument("--credit-run", default="phase3b6-demo-credit-base")
+    mrp_demo.add_argument("--economic-run", default="phase3b6-demo-economics")
+    mrp_demo.add_argument("--as-of", type=date.fromisoformat, default=date(2026, 3, 31))
+    mrp_demo.add_argument("--horizon", type=date.fromisoformat, default=date(2026, 6, 30))
+    mrp_demo.add_argument("--run-prefix", default="phase3c3-mrp-demo")
+    mrp_demo.add_argument("--mrp-config")
     args = parser.parse_args(argv)
     try:
         if args.command == "init-db":
@@ -465,6 +498,46 @@ def main(argv: list[str] | None = None) -> int:
             config = load_procurement_config(args.procurement_config)
             print(f"Procurement configuration valid: {config.version}")
             return 0
+        if args.command == "validate-mrp-config":
+            config = load_mrp_config(args.mrp_config)
+            print(f"MRP configuration valid: {config.version}")
+            return 0
+        mrp_commands = {
+            "plan-mrp", "mrp-report", "release-mrp-requisitions",
+            "compare-mrp-runs", "export-mrp", "run-mrp-demo",
+        }
+        if args.command in mrp_commands:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command == "plan-mrp":
+                        result = plan_mrp(
+                            session, args.run, args.order_run, args.credit_run,
+                            args.inventory_run, args.as_of, args.horizon,
+                            procurement_run_name=args.procurement_run,
+                            config=load_mrp_config(args.mrp_config),
+                        )
+                    elif args.command == "mrp-report":
+                        result = mrp_report(session, args.run)
+                    elif args.command == "release-mrp-requisitions":
+                        result = release_mrp_requisitions(
+                            session, args.run, args.procurement_run, args.release_date,
+                        )
+                    elif args.command == "compare-mrp-runs":
+                        result = compare_mrp_runs(session, args.runs)
+                    elif args.command == "export-mrp":
+                        result = export_mrp(session, args.run, args.output_prefix)
+                    else:
+                        from enterprisesim.mrp.demo import run_mrp_demonstration
+                        result = run_mrp_demonstration(
+                            session, load_config(args.config).name, args.order_run,
+                            args.credit_run, args.economic_run, args.as_of, args.horizon,
+                            args.run_prefix, load_mrp_config(args.mrp_config),
+                        )
+                    print(json.dumps(result, indent=2, default=str, allow_nan=False))
+                    return 0
+            finally:
+                engine.dispose()
         procurement_commands = {
             "create-inventory-run", "seed-supplier-profiles", "supplier-profile-report", "create-procurement-run",
             "create-procurement-requisition", "create-demonstration-requisitions",

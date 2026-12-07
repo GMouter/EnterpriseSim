@@ -83,3 +83,12 @@ outcomes, and receipt-to-inventory links are retained for as-of reports.
 Goods-receipt inventory movements are separate from accounting journal lines.
 See [procurement](procurement.md) for temporal, valuation, and source-document
 semantics.
+
+Phase 3C.3 adds `mrp_runs`, `mrp_order_lines`, `mrp_production_plans`,
+`mrp_operation_plans`, `mrp_material_plans`, `mrp_service_plans`,
+`mrp_resale_plans`, and `mrp_releases`. MRP runs link specific order, credit,
+inventory, manufacturing, and optional procurement sources and retain as-of
+dates, policy snapshots, and input fingerprints. Result rows are run-scoped;
+released material plans link to procurement requisitions. MRP rows are planning
+records, not stock movements, reservations, production orders, or journal
+entries. See [MRP](mrp.md) for the calculation and temporal boundaries.

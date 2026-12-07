@@ -369,58 +369,77 @@ def create_requisition(
     reason: str,
     originating_reference: str | None = None,
 ) -> int:
+    with session.begin():
+        return create_requisition_in_transaction(
+            session, run_name, reference, request_date, required_date, facility_id,
+            item_code, quantity, priority, reason, originating_reference,
+        )
+
+
+def create_requisition_in_transaction(
+    session: Session,
+    run_name: str,
+    reference: str,
+    request_date: date,
+    required_date: date,
+    facility_id: int,
+    item_code: str,
+    quantity: Decimal,
+    priority: str,
+    reason: str,
+    originating_reference: str | None = None,
+) -> int:
+    """Create a requisition inside a caller-owned transaction."""
     if not isinstance(quantity, Decimal) or not quantity.is_finite() or quantity <= 0:
         raise ValueError("requisition quantity must be a positive finite Decimal")
     if not reference or not reason or priority not in {"low", "normal", "high", "critical"}:
         raise ValueError("requisition reference, valid priority and reason are required")
     if required_date < request_date:
         raise ValueError("required delivery date precedes requisition date")
-    with session.begin():
-        run = session.scalar(select(ProcurementRun).where(ProcurementRun.name == run_name))
-        if run is None:
-            raise ValueError(f"procurement run not found: {run_name}")
-        if request_date < run.start_date or (run.end_date is not None and required_date > run.end_date):
-            raise ValueError("requisition dates are outside the procurement run")
-        inventory = session.get(InventoryRun, run.inventory_run_id)
-        company_facility = session.get(Facility, facility_id)
-        if company_facility is None or company_facility.company_id != run.company_id:
-            raise ValueError("requisition facility does not belong to the procurement company")
-        item = session.scalar(select(InventoryItem).where(
-            InventoryItem.company_id == run.company_id,
-            InventoryItem.item_code == item_code,
-        ))
-        if item is None or item.source_type != "material" or item.material_id is None:
-            raise ValueError("purchase requisitions must reference a physical inventory material")
-        unit = session.get(Material, item.material_id).unit
-        if unit != item.unit:
-            raise ValueError("material and inventory item units are incompatible")
-        quantum = D(1).scaleb(-item.quantity_scale)
-        if quantity.quantize(quantum, rounding=ROUND_HALF_UP) != quantity:
-            raise ValueError(f"requisition quantity has more than {item.quantity_scale} decimal places")
-        existing = session.scalar(select(PurchaseRequisition).where(
-            PurchaseRequisition.run_id == run.id, PurchaseRequisition.reference == reference
-        ))
-        expected = (
-            request_date, required_date, facility_id, item.id, quantity, unit, priority, reason,
-            originating_reference,
+    run = session.scalar(select(ProcurementRun).where(ProcurementRun.name == run_name))
+    if run is None:
+        raise ValueError(f"procurement run not found: {run_name}")
+    if request_date < run.start_date or (run.end_date is not None and required_date > run.end_date):
+        raise ValueError("requisition dates are outside the procurement run")
+    company_facility = session.get(Facility, facility_id)
+    if company_facility is None or company_facility.company_id != run.company_id:
+        raise ValueError("requisition facility does not belong to the procurement company")
+    item = session.scalar(select(InventoryItem).where(
+        InventoryItem.company_id == run.company_id,
+        InventoryItem.item_code == item_code,
+    ))
+    if item is None or item.source_type != "material" or item.material_id is None:
+        raise ValueError("purchase requisitions must reference a physical inventory material")
+    unit = session.get(Material, item.material_id).unit
+    if unit != item.unit:
+        raise ValueError("material and inventory item units are incompatible")
+    quantum = D(1).scaleb(-item.quantity_scale)
+    if quantity.quantize(quantum, rounding=ROUND_HALF_UP) != quantity:
+        raise ValueError(f"requisition quantity has more than {item.quantity_scale} decimal places")
+    existing = session.scalar(select(PurchaseRequisition).where(
+        PurchaseRequisition.run_id == run.id, PurchaseRequisition.reference == reference
+    ))
+    expected = (
+        request_date, required_date, facility_id, item.id, quantity, unit, priority, reason,
+        originating_reference,
+    )
+    if existing is not None:
+        actual = (
+            existing.request_date, existing.required_date, existing.facility_id,
+            existing.inventory_item_id, existing.quantity, existing.unit, existing.priority,
+            existing.reason, existing.originating_reference,
         )
-        if existing is not None:
-            actual = (
-                existing.request_date, existing.required_date, existing.facility_id,
-                existing.inventory_item_id, existing.quantity, existing.unit, existing.priority,
-                existing.reason, existing.originating_reference,
-            )
-            if actual != expected:
-                raise ValueError("requisition reference already exists with different input")
-            return existing.id
-        requisition = PurchaseRequisition(
-            run_id=run.id, reference=reference, request_date=request_date, required_date=required_date,
-            facility_id=facility_id, inventory_item_id=item.id, quantity=quantity, unit=unit,
-            priority=priority, reason=reason, originating_reference=originating_reference,
-        )
-        session.add(requisition)
-        session.flush()
-        return requisition.id
+        if actual != expected:
+            raise ValueError("requisition reference already exists with different input")
+        return existing.id
+    requisition = PurchaseRequisition(
+        run_id=run.id, reference=reference, request_date=request_date, required_date=required_date,
+        facility_id=facility_id, inventory_item_id=item.id, quantity=quantity, unit=unit,
+        priority=priority, reason=reason, originating_reference=originating_reference,
+    )
+    session.add(requisition)
+    session.flush()
+    return requisition.id
 
 
 def create_demonstration_requisitions(
