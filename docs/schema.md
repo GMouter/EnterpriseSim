@@ -92,3 +92,16 @@ dates, policy snapshots, and input fingerprints. Result rows are run-scoped;
 released material plans link to procurement requisitions. MRP rows are planning
 records, not stock movements, reservations, production orders, or journal
 entries. See [MRP](mrp.md) for the calculation and temporal boundaries.
+
+Phase 3C.4 adds `production_schedule_runs`,
+`production_schedule_batches`, `production_schedule_batch_orders`,
+`production_schedule_operations`, `production_schedule_segments`, and
+`production_schedule_capacity_periods`. Each schedule is tied to one MRP,
+credit, inventory, commercial simulation, and manufacturing revision branch.
+Batch-to-order pegging, operation precedence, time segments, and hourly
+machine/facility-labour capacity are retained per run. These are immutable
+planning projections; they do not represent production orders, material
+reservations, inventory movements, or accounting entries. MRP order lines
+separately retain existing inventory carrying value, incremental planned
+standard cost, and unsupported cost exposure. See
+[production scheduling](scheduling.md) for assumptions and validation rules.

@@ -1,4 +1,5 @@
-from datetime import date
+import json
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 import pytest
@@ -12,6 +13,7 @@ from enterprisesim.commercial.credit_models import CreditDecision
 from enterprisesim.commercial.demand import simulate_demand
 from enterprisesim.commercial.demand_config import load_demand_config
 from enterprisesim.commercial.orders import generate_orders
+from enterprisesim.commercial.order_models import SalesOrderLine
 from enterprisesim.commercial.pricing import run_pricing
 from enterprisesim.commercial.pricing_config import load_pricing_config
 from enterprisesim.commercial.quotation import generate, simulate_conversion
@@ -31,7 +33,7 @@ from enterprisesim.inventory.service import (
 )
 from enterprisesim.manufacturing.active import activate
 from enterprisesim.manufacturing.config import load_manufacturing_config
-from enterprisesim.manufacturing.models import ProductProfile
+from enterprisesim.manufacturing.models import ProductProfile, WorkCentre
 from enterprisesim.manufacturing.seed import seed_manufacturing
 from enterprisesim.models import Company, JournalEntry
 from enterprisesim.mrp.config import MRPConfig, load_mrp_config
@@ -40,6 +42,7 @@ from enterprisesim.mrp.models import (
     MRPProductionPlan,
     MRPRelease,
     MRPRun,
+    MRPMaterialPlan,
 )
 from enterprisesim.mrp.reports import mrp_report
 from enterprisesim.mrp.service import plan_mrp, release_mrp_requisitions
@@ -51,6 +54,20 @@ from enterprisesim.procurement.service import (
 )
 from enterprisesim.reports import opening_balance_sheet
 from enterprisesim.seed import seed_database
+from enterprisesim.scheduling.config import CapacityOverrides, load_scheduling_config
+from enterprisesim.scheduling.models import (
+    ScheduleBatch,
+    ScheduleCapacityPeriod,
+    ScheduleOperation,
+    ScheduleOperationSegment,
+    SchedulingRun,
+)
+from enterprisesim.scheduling.reports import compare_schedules, export_schedule
+from enterprisesim.scheduling.service import (
+    schedule_production,
+    schedule_report,
+    validate_schedule,
+)
 
 AS_OF = date(2026, 3, 31)
 HORIZON = date(2026, 3, 31)
@@ -115,6 +132,8 @@ def _plan(session, name="mrp-plan", inventory_run="mrp-empty-stock"):
 def test_mrp_configuration_cli_and_planning_reconciliation(mrp_ready, capsys):
     assert main(["validate-mrp-config"]) == 0
     assert load_mrp_config().version in capsys.readouterr().out
+    assert main(["validate-scheduling-config"]) == 0
+    assert "scheduling-synthetic-v1" in capsys.readouterr().out
 
     with Session(mrp_ready) as session:
         summary = _plan(session)
@@ -134,6 +153,26 @@ def test_mrp_configuration_cli_and_planning_reconciliation(mrp_ready, capsys):
             Decimal(0),
         ) == Decimal(summary["eligible_commitment_gbp"])
         assert report["approved_backlog_gbp"] == categories["approved"]["value_gbp"]
+        supported_lines = session.execute(
+            select(MRPOrderLine, SalesOrderLine)
+            .join(SalesOrderLine, SalesOrderLine.id == MRPOrderLine.order_line_id)
+            .where(
+                MRPOrderLine.mrp_run_id == run_id,
+                MRPOrderLine.credit_status == "approved",
+                SalesOrderLine.estimated_standard_cost_gbp.is_not(None),
+            )
+        ).all()
+        assert supported_lines
+        for mrp_line, source_line in supported_lines:
+            assert mrp_line.supported_standard_cost_gbp == (
+                source_line.estimated_standard_cost_gbp * mrp_line.outstanding_quantity
+            ).quantize(Decimal(".01"))
+            assert mrp_line.incremental_planned_standard_cost_gbp == (
+                source_line.estimated_standard_cost_gbp * mrp_line.net_production_quantity
+            ).quantize(Decimal(".01"))
+        assert Decimal(report["supported_standard_cost_on_ordered_products_gbp"]) > 0
+        assert Decimal(report["incremental_planned_manufacturing_standard_cost_gbp"]) >= 0
+        assert Decimal(report["existing_inventory_carrying_value_allocated_gbp"]) >= 0
         assert all(
             Decimal(item["gross_requirement"]) >= 0
             and Decimal(item["proposed_quantity"]) >= 0
@@ -353,3 +392,222 @@ def test_mrp_config_rejects_nonpositive_order_increment():
     config["default_order_increment"] = Decimal(0)
     with pytest.raises(ValueError):
         MRPConfig.model_validate(config)
+
+
+def test_finite_capacity_schedule_is_replayable_and_policy_isolated(mrp_ready, tmp_path):
+    with Session(mrp_ready) as session:
+        mrp = _plan(session, "schedule-source")
+        journal_count_before = session.scalar(select(func.count()).select_from(JournalEntry))
+        opening_before = opening_balance_sheet(session, load_config().name)
+        inventory_before = reconcile_opening_inventory(session, load_config().name)
+        receivables_before = reconcile_opening(session, load_config().name)
+        session.commit()
+        first = schedule_production(
+            session, "schedule-edd", "schedule-source", AS_OF, HORIZON,
+            policy="earliest_due_date", config=load_scheduling_config(),
+        )
+        replay = schedule_production(
+            session, "schedule-edd", "schedule-source", AS_OF, HORIZON,
+            policy="earliest_due_date", config=load_scheduling_config(),
+        )
+        alternative = schedule_production(
+            session, "schedule-priority", "schedule-source", AS_OF, HORIZON,
+            policy="commercial_priority", config=load_scheduling_config(),
+            overrides=CapacityOverrides(machine_availability_multiplier=Decimal(".95")),
+        )
+        assert first["batch_count"] > 0
+        assert replay["input_hash"] == first["input_hash"]
+        assert first["policy"] != alternative["policy"]
+        assert first["run"] != alternative["run"]
+        assert session.scalar(select(func.count()).select_from(SchedulingRun)) == 2
+        for schedule_id in session.scalars(select(SchedulingRun.id)):
+            validate_schedule(session, schedule_id)
+        comparison = compare_schedules(session, ["schedule-edd", "schedule-priority"])
+        assert len(comparison["runs"]) == 2
+        report = schedule_report(session, "schedule-edd")
+        assert report["production_by_sku"]
+        assert all(
+            "planned_start_quantity" in row
+            for row in report["production_by_sku"]
+        )
+        assert report["capacity_by_work_centre_month"]
+        assert all(
+            "scheduled_setup_hours" in row
+            and "scheduled_processing_hours" in row
+            for row in report["capacity_by_work_centre_month"]
+        )
+        exports = export_schedule(session, "schedule-edd", tmp_path / "schedule")
+        assert set(exports) == {
+            "batches", "operations", "capacity", "capacity_rollup",
+            "production_by_sku", "customer_orders",
+        }
+        assert all((tmp_path / f"schedule-{suffix}.csv").exists() for suffix in (
+            "batches", "operations", "capacity", "capacity-rollup",
+            "production-by-sku", "customer-orders",
+        ))
+        assert session.scalar(select(func.count()).select_from(JournalEntry)) == journal_count_before
+        assert opening_balance_sheet(session, load_config().name) == opening_before
+        assert reconcile_opening_inventory(session, load_config().name) == inventory_before
+        assert reconcile_opening(session, load_config().name) == receivables_before
+        assert mrp["category_reconciled"] is True
+
+
+def test_scheduling_rejects_dates_outside_source_mrp_run(mrp_ready):
+    with Session(mrp_ready) as session:
+        _plan(session, "schedule-date-source")
+        with pytest.raises(ValueError, match="schedule dates"):
+            schedule_production(
+                session, "schedule-invalid-date", "schedule-date-source",
+                date(2026, 3, 30), HORIZON,
+            )
+        assert session.scalar(select(SchedulingRun.id).where(
+            SchedulingRun.name == "schedule-invalid-date"
+        )) is None
+
+
+def test_independent_schedule_validator_detects_persisted_corruption(mrp_ready):
+    with Session(mrp_ready) as session:
+        _plan(session, "schedule-validator-source")
+        session.commit()
+        schedule_production(
+            session, "schedule-validator-target", "schedule-validator-source",
+            AS_OF, HORIZON, config=load_scheduling_config(),
+        )
+        run = session.scalar(select(SchedulingRun).where(
+            SchedulingRun.name == "schedule-validator-target"
+        ))
+        assert run is not None
+        assert validate_schedule(session, run.id)["valid"] is True
+
+        machine_period = session.scalar(select(ScheduleCapacityPeriod).where(
+            ScheduleCapacityPeriod.schedule_run_id == run.id,
+            ScheduleCapacityPeriod.resource_type == "machine",
+            ScheduleCapacityPeriod.allocated_hours > 0,
+        ))
+        labour_period = session.scalar(select(ScheduleCapacityPeriod).where(
+            ScheduleCapacityPeriod.schedule_run_id == run.id,
+            ScheduleCapacityPeriod.resource_type == "labour",
+            ScheduleCapacityPeriod.allocated_hours > 0,
+        ))
+        assert machine_period is not None and labour_period is not None
+        machine_practical = machine_period.practical_capacity_hours
+        machine_period.practical_capacity_hours = machine_period.allocated_hours - Decimal(".01")
+        assert "resource_capacity_exceeded" in {
+            item["code"] for item in validate_schedule(session, run.id)["violations"]
+        }
+        machine_period.practical_capacity_hours = machine_practical
+        labour_practical = labour_period.practical_capacity_hours
+        labour_period.practical_capacity_hours = labour_period.allocated_hours - Decimal(".01")
+        assert "resource_capacity_exceeded" in {
+            item["code"] for item in validate_schedule(session, run.id)["violations"]
+        }
+        labour_period.practical_capacity_hours = labour_practical
+
+        operation = session.scalar(select(ScheduleOperation).where(
+            ScheduleOperation.schedule_run_id == run.id,
+            ScheduleOperation.sequence > 1,
+            ScheduleOperation.schedule_status == "scheduled",
+        ))
+        assert operation is not None
+        predecessor_id = operation.predecessor_operation_id
+        operation.predecessor_operation_id = None
+        assert "operation_precedence_reference_invalid" in {
+            item["code"] for item in validate_schedule(session, run.id)["violations"]
+        }
+        operation.predecessor_operation_id = predecessor_id
+        end_at = operation.end_at
+        operation.end_at = datetime.combine(HORIZON + timedelta(days=1), time.min) + timedelta(minutes=1)
+        assert "operation_after_horizon" in {
+            item["code"] for item in validate_schedule(session, run.id)["violations"]
+        }
+        operation.end_at = end_at
+
+        segment = session.scalar(select(ScheduleOperationSegment).join(
+            ScheduleOperation, ScheduleOperation.id == ScheduleOperationSegment.operation_id
+        ).where(
+            ScheduleOperation.schedule_run_id == run.id,
+            ScheduleOperation.work_centre_id.is_not(None),
+        ))
+        assert segment is not None
+        segment_start = segment.start_at
+        segment_end = segment.end_at
+        days_to_saturday = (5 - segment.start_at.weekday()) % 7 or 7
+        segment.start_at = segment.start_at + timedelta(days=days_to_saturday)
+        segment.end_at = segment.end_at + timedelta(days=days_to_saturday)
+        assert "segment_outside_working_calendar" in {
+            item["code"] for item in validate_schedule(session, run.id)["violations"]
+        }
+        segment.start_at = segment_start
+        segment.end_at = segment_end
+
+        segment_operation = session.get(ScheduleOperation, segment.operation_id)
+        assert segment_operation is not None
+        centre = session.get(WorkCentre, segment_operation.work_centre_id)
+        assert centre is not None
+        config_json = run.config_json
+        stored_config = json.loads(config_json)
+        stored_config["config"]["downtime_windows"] = [{
+            "resource_code": centre.code,
+            "start": segment_start.isoformat(),
+            "end": segment_end.isoformat(),
+            "reason": "validator negative test",
+        }]
+        run.config_json = json.dumps(stored_config)
+        assert "segment_during_resource_downtime" in {
+            item["code"] for item in validate_schedule(session, run.id)["violations"]
+        }
+        run.config_json = config_json
+
+        batch = session.scalar(select(ScheduleBatch).where(
+            ScheduleBatch.schedule_run_id == run.id
+        ))
+        assert batch is not None
+        starts = batch.planned_start_quantity
+        batch.planned_start_quantity = starts + Decimal(1)
+        assert "batch_yield_mismatch" in {
+            item["code"] for item in validate_schedule(session, run.id)["violations"]
+        }
+        batch.planned_start_quantity = starts
+
+        segment_sequence = max(
+            row.sequence for row in session.scalars(select(ScheduleOperationSegment).where(
+                ScheduleOperationSegment.operation_id == segment.operation_id
+            ))
+        )
+        allocated_operation = session.get(ScheduleOperation, segment.operation_id)
+        assert allocated_operation is not None
+        duplicate = ScheduleOperationSegment(
+            operation_id=segment.operation_id,
+            sequence=segment_sequence + 1,
+            segment_type="processing",
+            start_at=segment.start_at,
+            end_at=segment.end_at,
+            machine_load_hours=allocated_operation.setup_hours + allocated_operation.machine_hours,
+            labour_load_hours=allocated_operation.setup_hours + allocated_operation.labour_hours,
+        )
+        session.add(duplicate)
+        session.flush()
+        assert "duplicate_operation_allocation" in {
+            item["code"] for item in validate_schedule(session, run.id)["violations"]
+        }
+        session.delete(duplicate)
+        session.flush()
+
+        mrp = session.get(MRPRun, run.mrp_run_id)
+        assert mrp is not None
+        material_plan = session.scalar(select(MRPMaterialPlan).where(
+            MRPMaterialPlan.mrp_run_id == mrp.id
+        ))
+        assert material_plan is not None
+        shortage = material_plan.projected_shortage
+        proposed = material_plan.proposed_quantity
+        material_plan.projected_shortage = Decimal(1)
+        material_plan.proposed_quantity = Decimal(0)
+        validation = validate_schedule(session, run.id)
+        assert "material_readiness_mismatch" in {
+            item["code"] for item in validation["violations"]
+        }
+        assert any("batch-level material allocations" in note
+                   for note in validation["unsupported_conditions"])
+        material_plan.projected_shortage = shortage
+        material_plan.proposed_quantity = proposed

@@ -35,6 +35,11 @@ quantities round up to each product's configured manufacturing batch size.
 Material gross requirements include BOM scrap using `gross = starts * BOM
 quantity / (1 - scrap rate)`. Routing hours, lead dates, and outsourced service
 units are indicative requirements, not a feasible or capacity-leveled schedule.
+Per-unit frozen estimated standard cost is extended by remaining order
+quantity, matching commercial backlog reports. MRP separately reports existing
+inventory carrying value allocated to orders, incremental planned manufacturing
+standard cost, and unsupported cost exposure; these measures are not
+interchangeable.
 Weekly buckets start Monday. Configured safety stock, minimum quantities,
 order increments, critical-material multipliers, and lead times are illustrative
 synthetic planning assumptions; they do not amend manufacturing standards or
@@ -115,9 +120,10 @@ population.
 
 ## Limits and future interfaces
 
-MRP does not model production scheduling, capacity constraints, production
-orders, labor allocation, material issue, yield realization, quality release,
-inventory reservation, dispatch, invoicing, or accounting. The synthetic
+MRP does not model production orders, material issue, yield realization,
+quality release, inventory reservation, dispatch, invoicing, or accounting.
+Finite-capacity planning is implemented separately over immutable MRP snapshots;
+see [finite-capacity scheduling](scheduling.md). The synthetic
 stock factors, safety stock, lot sizing, lead times, and supplier outcomes are
 not calibrated forecasts. Continuous procurement, production, and inventory
 history is required before planning can safely treat stock from an earlier

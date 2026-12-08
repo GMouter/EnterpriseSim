@@ -1,0 +1,9 @@
+{
+  "version": "scheduling-synthetic-v1",
+  "granularity_minutes": 60,
+  "shift_start_hour": 7,
+  "working_weekdays": [0, 1, 2, 3, 4],
+  "external_lead_days": 5,
+  "maximum_horizon_days": 184,
+  "downtime_windows": []
+}

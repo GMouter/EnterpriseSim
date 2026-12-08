@@ -71,6 +71,9 @@ class MRPOrderLine(Base):
     commitment_gbp: Mapped[Decimal] = mapped_column(MoneyType())
     supported_standard_cost_gbp: Mapped[Decimal | None] = mapped_column(MoneyType(), nullable=True)
     indicative_standard_cost_surplus_gbp: Mapped[Decimal | None] = mapped_column(MoneyType(), nullable=True)
+    existing_inventory_carrying_value_gbp: Mapped[Decimal | None] = mapped_column(MoneyType(), nullable=True)
+    incremental_planned_standard_cost_gbp: Mapped[Decimal | None] = mapped_column(MoneyType(), nullable=True)
+    unsupported_cost_exposure_gbp: Mapped[Decimal | None] = mapped_column(MoneyType(), nullable=True)
 
 
 class MRPProductionPlan(Base):

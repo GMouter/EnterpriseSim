@@ -158,8 +158,25 @@ The [MRP planning foundation](docs/mrp.md) creates dated, run-scoped material
 requirements from credit-approved sales orders, nets available stock and
 dated procurement supply, and can release material proposals as procurement
 requisitions. Its production quantities and hours are indicative plans only:
-it does not schedule or execute production, consume stock, reserve capacity,
-or create accounting entries.
+it does not execute production, consume stock, reserve capacity, or create
+accounting entries. MRP cost reporting extends frozen per-unit standard cost
+by outstanding quantity and distinguishes inventory carrying value from
+incremental planned manufacturing cost.
+
+The separate [finite-capacity scheduling foundation](docs/scheduling.md)
+projects MRP production batches through deterministic hourly machine and
+facility-labour calendars. It supports policy and capacity comparisons,
+material-readiness flags, schedule validation and CSV exports. Schedules are
+planning-only and do not authorize production, reserve materials, create
+inventory, recognize revenue, or post journals.
+
+The independent validator reconciles persisted batches and routing to the
+source MRP and checks capacity, calendar and downtime constraints. Reports
+include SKU and customer-order delivery breakdowns, monthly setup/processing
+workload and outsourced lead-time ranges. Material readiness remains an MRP
+aggregate indicator, not batch-level proof of physical material availability.
+For the matched A/B/C, sequencing-policy, capacity-sensitivity and later
+procurement demonstration, see [scheduling](docs/scheduling.md).
 
 After initializing and seeding the company, manufacturing and inventory
 masters, then create a 2026 economic run and the matched Q1 policy comparison.

@@ -96,9 +96,25 @@ def mrp_report(session: Session, name: str) -> dict[str, object]:
             "finished_goods_quantity": str(row.finished_goods_quantity),
             "net_production_quantity": str(row.net_production_quantity),
             "commitment_gbp": f"{row.commitment_gbp:.2f}",
+            "supported_standard_cost_gbp": (
+                None if row.supported_standard_cost_gbp is None
+                else f"{row.supported_standard_cost_gbp:.2f}"
+            ),
             "indicative_standard_cost_surplus_gbp": (
                 None if row.indicative_standard_cost_surplus_gbp is None
                 else f"{row.indicative_standard_cost_surplus_gbp:.2f}"
+            ),
+            "existing_inventory_carrying_value_gbp": (
+                None if row.existing_inventory_carrying_value_gbp is None
+                else f"{row.existing_inventory_carrying_value_gbp:.2f}"
+            ),
+            "incremental_planned_standard_cost_gbp": (
+                None if row.incremental_planned_standard_cost_gbp is None
+                else f"{row.incremental_planned_standard_cost_gbp:.2f}"
+            ),
+            "unsupported_cost_exposure_gbp": (
+                None if row.unsupported_cost_exposure_gbp is None
+                else f"{row.unsupported_cost_exposure_gbp:.2f}"
             ),
         } for row in order_lines],
         "production_plans": [{

@@ -80,3 +80,10 @@ Positive material proposals can be released atomically as requisitions through
 the procurement service, but do not reserve inventory or execute production.
 See [MRP](mrp.md) for as-of rules, netting, assumptions, and the matched
 demonstration workflow.
+
+Finite-capacity scheduling is a separate immutable projection over one MRP
+snapshot. It applies deterministic dispatch rules and persisted hourly machine
+and facility-labour calendars, validates operation precedence and capacity, and
+does not release production or reserve inventory. See
+[production scheduling](scheduling.md) for its synthetic calendar,
+material-readiness semantics, CLI, and limitations.

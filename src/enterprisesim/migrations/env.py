@@ -17,6 +17,7 @@ import enterprisesim.commercial.event_models
 import enterprisesim.inventory.models
 import enterprisesim.procurement.models
 import enterprisesim.mrp.models
+import enterprisesim.scheduling.models
 
 config = context.config
 target_metadata = Base.metadata

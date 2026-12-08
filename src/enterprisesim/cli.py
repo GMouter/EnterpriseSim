@@ -67,6 +67,17 @@ from enterprisesim.procurement.reports import (
 from enterprisesim.mrp.config import load_mrp_config
 from enterprisesim.mrp.service import plan_mrp, release_mrp_requisitions
 from enterprisesim.mrp.reports import compare_mrp_runs, export_mrp, mrp_report
+from enterprisesim.scheduling.config import (
+    CapacityOverrides,
+    load_scheduling_config,
+)
+from enterprisesim.scheduling.models import SchedulingRun
+from enterprisesim.scheduling.service import schedule_production, schedule_report, validate_schedule
+from enterprisesim.scheduling.reports import compare_schedules, export_schedule
+from enterprisesim.scheduling.demo import (
+    run_scheduling_completion_demonstration,
+    run_scheduling_demonstration,
+)
 from enterprisesim.commercial.pricing_config import PricingConfig, load_pricing_config
 from enterprisesim.commercial.pricing import run_pricing
 from enterprisesim.commercial.pricing_reports import report as pricing_report, export as export_pricing, sensitivity
@@ -467,6 +478,47 @@ def main(argv: list[str] | None = None) -> int:
     mrp_demo.add_argument("--horizon", type=date.fromisoformat, default=date(2026, 6, 30))
     mrp_demo.add_argument("--run-prefix", default="phase3c3-mrp-demo")
     mrp_demo.add_argument("--mrp-config")
+    schedule_config = sub.add_parser("validate-scheduling-config")
+    schedule_config.add_argument("--scheduling-config")
+    schedule = sub.add_parser("schedule-production")
+    schedule.add_argument("--run", required=True)
+    schedule.add_argument("--mrp-run", required=True)
+    schedule.add_argument("--as-of", type=date.fromisoformat, required=True)
+    schedule.add_argument("--horizon", type=date.fromisoformat, required=True)
+    schedule.add_argument("--policy", choices=[
+        "earliest_due_date", "commercial_priority", "bottleneck_aware",
+    ], default="earliest_due_date")
+    schedule.add_argument("--scheduling-config")
+    schedule.add_argument("--additional-machine", action="append", default=[],
+                          metavar="WORK_CENTRE:COUNT")
+    schedule.add_argument("--additional-labour", action="append", default=[],
+                          metavar="FACILITY_CODE:HOURS_PER_WEEK")
+    schedule.add_argument("--machine-availability", type=Decimal, default=Decimal(1))
+    schedule_report_parser = sub.add_parser("production-schedule-report")
+    schedule_report_parser.add_argument("--run", required=True)
+    schedule_validate = sub.add_parser("validate-production-schedule")
+    schedule_validate.add_argument("--run", required=True)
+    schedule_compare = sub.add_parser("compare-production-schedules")
+    schedule_compare.add_argument("--runs", nargs="+", required=True)
+    schedule_export = sub.add_parser("export-production-schedule")
+    schedule_export.add_argument("--run", required=True)
+    schedule_export.add_argument("--output-prefix", required=True)
+    schedule_demo = sub.add_parser("run-scheduling-demo")
+    schedule_demo.add_argument("--mrp-run", required=True)
+    schedule_demo.add_argument("--as-of", type=date.fromisoformat, required=True)
+    schedule_demo.add_argument("--horizon", type=date.fromisoformat, required=True)
+    schedule_demo.add_argument("--run-prefix", default="phase3c4-schedule")
+    schedule_demo.add_argument("--post-receipt-mrp-run")
+    schedule_demo.add_argument("--scheduling-config")
+    schedule_completion_demo = sub.add_parser("run-scheduling-completion-demo")
+    schedule_completion_demo.add_argument("--mrp-a", required=True)
+    schedule_completion_demo.add_argument("--mrp-b", required=True)
+    schedule_completion_demo.add_argument("--mrp-c", required=True)
+    schedule_completion_demo.add_argument("--post-receipt-mrp-run", required=True)
+    schedule_completion_demo.add_argument("--as-of", type=date.fromisoformat, required=True)
+    schedule_completion_demo.add_argument("--horizon", type=date.fromisoformat, required=True)
+    schedule_completion_demo.add_argument("--run-prefix", default="phase3c4-schedule-review")
+    schedule_completion_demo.add_argument("--scheduling-config")
     args = parser.parse_args(argv)
     try:
         if args.command == "init-db":
@@ -502,6 +554,78 @@ def main(argv: list[str] | None = None) -> int:
             config = load_mrp_config(args.mrp_config)
             print(f"MRP configuration valid: {config.version}")
             return 0
+        if args.command == "validate-scheduling-config":
+            config = load_scheduling_config(args.scheduling_config)
+            print(f"Scheduling configuration valid: {config.version}")
+            return 0
+        scheduling_commands = {
+            "schedule-production", "production-schedule-report",
+            "validate-production-schedule", "compare-production-schedules", "export-production-schedule",
+            "run-scheduling-demo", "run-scheduling-completion-demo",
+        }
+        if args.command in scheduling_commands:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command == "schedule-production":
+                        def parse_pairs(values: list[str], value_type):
+                            parsed = {}
+                            for value in values:
+                                key, separator, raw = value.partition(":")
+                                if not separator or not key or not raw or key in parsed:
+                                    raise ValueError(f"invalid or duplicate override: {value}")
+                                parsed[key] = value_type(raw)
+                            return parsed
+
+                        overrides = CapacityOverrides(
+                            additional_machines=parse_pairs(args.additional_machine, int),
+                            additional_labour_hours_per_week_by_facility=parse_pairs(
+                                args.additional_labour, Decimal,
+                            ),
+                            machine_availability_multiplier=args.machine_availability,
+                        )
+                        result = schedule_production(
+                            session, args.run, args.mrp_run, args.as_of, args.horizon,
+                            policy=args.policy,
+                            config=load_scheduling_config(args.scheduling_config),
+                            overrides=overrides,
+                        )
+                    elif args.command == "production-schedule-report":
+                        result = schedule_report(session, args.run)
+                    elif args.command == "validate-production-schedule":
+                        schedule = session.scalar(select(SchedulingRun).where(
+                            SchedulingRun.name == args.run
+                        ))
+                        if schedule is None:
+                            raise ValueError(f"schedule run not found: {args.run}")
+                        result = validate_schedule(session, schedule.id)
+                    elif args.command == "compare-production-schedules":
+                        result = compare_schedules(session, args.runs)
+                    elif args.command == "export-production-schedule":
+                        result = export_schedule(session, args.run, args.output_prefix)
+                    elif args.command == "run-scheduling-demo":
+                        result = run_scheduling_demonstration(
+                            session, args.mrp_run, args.as_of, args.horizon,
+                            args.run_prefix,
+                            post_receipt_mrp_run_name=args.post_receipt_mrp_run,
+                            config=load_scheduling_config(args.scheduling_config),
+                        )
+                    else:
+                        result = run_scheduling_completion_demonstration(
+                            session,
+                            {"A": args.mrp_a, "B": args.mrp_b, "C": args.mrp_c},
+                            args.post_receipt_mrp_run,
+                            args.as_of,
+                            args.horizon,
+                            args.run_prefix,
+                            config=load_scheduling_config(args.scheduling_config),
+                        )
+                    print(json.dumps(result, indent=2, default=str, allow_nan=False))
+                    if args.command == "validate-production-schedule" and not result["valid"]:
+                        return 1
+                    return 0
+            finally:
+                engine.dispose()
         mrp_commands = {
             "plan-mrp", "mrp-report", "release-mrp-requisitions",
             "compare-mrp-runs", "export-mrp", "run-mrp-demo",

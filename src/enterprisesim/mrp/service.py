@@ -161,9 +161,9 @@ def _line_and_order_population(
             if outstanding == 0:
                 continue
             cancelled_value = _money(line.frozen_gbp_total * D(cancelled) / D(line.ordered_quantity))
-            cost = (
+            unit_cost = (
                 None if line.estimated_standard_cost_gbp is None
-                else _money(line.estimated_standard_cost_gbp * D(outstanding) / D(line.ordered_quantity))
+                else line.estimated_standard_cost_gbp
             )
             need_date = line.requested_delivery_date
             in_horizon = need_date <= horizon
@@ -179,7 +179,7 @@ def _line_and_order_population(
                 "reasons": line_reasons,
                 "outstanding": D(outstanding),
                 "commitment_gbp": line.frozen_gbp_total - cancelled_value,
-                "standard_cost_gbp": cost,
+                "standard_cost_gbp": unit_cost,
                 "need_date": need_date,
                 "in_horizon": in_horizon,
                 "state": state,
@@ -418,6 +418,7 @@ def plan_mrp(
             session, inventory_run, procurement_run, as_of, horizon,
         )
         input_fact = {
+            "planner_version": "mrp-cost-reconciliation-v2",
             "order_run": [order_run.id, order_run.input_hash, order_run.manufacturing_hash],
             "credit_run": [credit_run.id, credit_run.input_hash],
             "decisions": decision_facts,
@@ -473,6 +474,7 @@ def plan_mrp(
             )
         }
         stock_by_item_facility: dict[tuple[int, int], Decimal] = defaultdict(Decimal)
+        inventory_value_by_item_facility: dict[tuple[int, int], Decimal] = defaultdict(Decimal)
         item_by_code = {
             item.item_code: item for item in session.scalars(
                 select(InventoryItem).where(InventoryItem.company_id == company.id)
@@ -481,7 +483,18 @@ def plan_mrp(
         for stock in inventory_rows:
             item = item_by_code.get(stock["item_code"])
             if item is not None:
-                stock_by_item_facility[(item.id, stock["facility_id"])] += stock["available_quantity"]
+                key = (item.id, stock["facility_id"])
+                stock_by_item_facility[key] += stock["available_quantity"]
+                if stock["quantity"] > 0:
+                    inventory_value_by_item_facility[key] += (
+                        stock["carrying_value_gbp"] * stock["available_quantity"]
+                        / stock["quantity"]
+                    )
+        inventory_unit_cost_by_item_facility = {
+            key: value / stock_by_item_facility[key]
+            for key, value in inventory_value_by_item_facility.items()
+            if stock_by_item_facility[key] > 0
+        }
 
         item_by_product_type: dict[tuple[int, str], InventoryItem] = {}
         resale_requirements: dict[tuple[int, int, date], list[tuple[Decimal, Decimal]]] = defaultdict(list)
@@ -505,6 +518,7 @@ def plan_mrp(
             product, profile, division = product_data[line.product_id]
             net_quantity = ZERO
             finished_quantity = ZERO
+            inventory_carrying_value = ZERO
             facility_id = line.facility_id or profile.facility_id
             reasons = list(row["reasons"])
             if row["status"] == "approved" and profile.product_type in {"manufactured", "resale"}:
@@ -532,6 +546,13 @@ def plan_mrp(
                     available = stock_by_item_facility[(item.id, facility_id)]
                     finished_quantity = min(row["outstanding"], available)
                     stock_by_item_facility[(item.id, facility_id)] -= finished_quantity
+                    unit_carrying_cost = inventory_unit_cost_by_item_facility.get(
+                        (item.id, facility_id), ZERO
+                    )
+                    if finished_quantity > 0:
+                        inventory_carrying_value = _money(
+                            unit_carrying_cost * finished_quantity
+                        )
                     uncovered = row["outstanding"] - finished_quantity
                     if profile.product_type == "resale":
                         resale_requirements[(product.id, facility_id, _week(row["need_date"]))].append(
@@ -547,10 +568,23 @@ def plan_mrp(
                         })
             if row["status"] != "approved":
                 reasons.append(f"credit_{row['status']}")
-            standard_cost = row["standard_cost_gbp"]
+            unit_cost = row["standard_cost_gbp"]
+            standard_cost = (
+                None if unit_cost is None
+                else _money(unit_cost * row["outstanding"])
+            )
+            incremental_cost = (
+                None if unit_cost is None
+                else _money(unit_cost * net_quantity)
+            )
             surplus = (
                 None if standard_cost is None
                 else row["commitment_gbp"] - standard_cost
+            )
+            unsupported_cost = (
+                row["commitment_gbp"]
+                if row["credit_status"] == "approved" and standard_cost is None
+                else ZERO
             )
             session.add(MRPOrderLine(
                 mrp_run_id=mrp_run.id, order_id=order.id, order_line_id=line.id,
@@ -562,6 +596,9 @@ def plan_mrp(
                 net_production_quantity=net_quantity, commitment_gbp=row["commitment_gbp"],
                 supported_standard_cost_gbp=standard_cost,
                 indicative_standard_cost_surplus_gbp=surplus,
+                existing_inventory_carrying_value_gbp=inventory_carrying_value,
+                incremental_planned_standard_cost_gbp=incremental_cost,
+                unsupported_cost_exposure_gbp=unsupported_cost,
             ))
         session.flush()
 
@@ -730,6 +767,26 @@ def _summary_for_run(session: Session, run: MRPRun, replay: bool = False) -> dic
         for line in order_lines
         if line.credit_status == "approved" and line.indicative_standard_cost_surplus_gbp is not None
     ), ZERO)
+    supported_order_cost = sum((
+        line.supported_standard_cost_gbp or ZERO
+        for line in order_lines if line.credit_status == "approved"
+    ), ZERO)
+    costed_order_value = sum((
+        line.commitment_gbp for line in order_lines
+        if line.credit_status == "approved" and line.supported_standard_cost_gbp is not None
+    ), ZERO)
+    allocated_inventory_value = sum((
+        line.existing_inventory_carrying_value_gbp or ZERO
+        for line in order_lines if line.credit_status == "approved"
+    ), ZERO)
+    incremental_standard_cost = sum((
+        line.incremental_planned_standard_cost_gbp or ZERO
+        for line in order_lines if line.credit_status == "approved"
+    ), ZERO)
+    unsupported_cost = sum((
+        line.unsupported_cost_exposure_gbp or ZERO
+        for line in order_lines if line.credit_status == "approved"
+    ), ZERO)
     total_eligible = sum((int(value["count"]) for value in category.values()), 0)
     total_value = sum((D(value["value_gbp"]) for value in category.values()), ZERO)
     return {
@@ -745,8 +802,33 @@ def _summary_for_run(session: Session, run: MRPRun, replay: bool = False) -> dic
         "category_reconciled": sum(int(value["count"]) for value in category.values()) == len(order_lines)
         and sum((D(value["value_gbp"]) for value in category.values()), ZERO) == total_value,
         "approved_backlog_gbp": str(_money(D(approved))),
+        "approved_order_value_gbp": str(_money(D(approved))),
+        "costed_approved_order_value_gbp": str(_money(costed_order_value)),
+        "supported_standard_cost_on_ordered_products_gbp": str(_money(supported_order_cost)),
+        "existing_inventory_carrying_value_allocated_gbp": str(_money(allocated_inventory_value)),
+        "incremental_planned_manufacturing_standard_cost_gbp": str(_money(incremental_standard_cost)),
+        "unsupported_cost_exposure_gbp": str(_money(unsupported_cost)),
         "credit_review_required_count": sum(1 for line in order_lines if line.eligibility == "review_required"),
         "indicative_standard_cost_surplus_gbp": str(_money(cost_surplus)),
+        "supported_standard_cost_surplus_gbp": str(_money(cost_surplus)),
+        "financial_cost_reconciliation": {
+            "approved_order_value_gbp": str(_money(D(approved))),
+            "order_value_with_supported_standard_cost_gbp": str(_money(costed_order_value)),
+            "order_value_without_supported_standard_cost_gbp": str(_money(unsupported_cost)),
+            "extended_standard_cost_gbp": str(_money(supported_order_cost)),
+            "indicative_standard_cost_surplus_gbp": str(_money(cost_surplus)),
+            "indicative_surplus_margin_on_supported_value_percent": str(_money(
+                cost_surplus / costed_order_value * D(100)
+            )) if costed_order_value else None,
+            "existing_inventory_carrying_value_allocated_gbp": str(_money(allocated_inventory_value)),
+            "incremental_planned_manufacturing_standard_cost_gbp": str(_money(incremental_standard_cost)),
+            "basis_note": (
+                "Extended standard cost and its indicative surplus use supported per-unit standard cost "
+                "times outstanding approved order quantity. Existing inventory carrying value and "
+                "incremental planned manufacturing standard cost are separate planning measures and "
+                "must not both be subtracted from the same order value."
+            ),
+        },
         "production_plan_count": len(production),
         "planned_machine_hours": str(sum((row.machine_hours for row in production), ZERO)),
         "planned_labour_hours": str(sum((row.labour_hours for row in production), ZERO)),

@@ -1,6 +1,6 @@
 # Development backlog and known limitations
 
-This document records known limitations and deferred work after Phase 3C.3.
+This document records known limitations and deferred work after Phase 3C.4.
 It is a planning aid, not a commitment to implement every item in the listed
 order.
 
@@ -55,10 +55,16 @@ accounting results.
   manufacturing or customer fulfillment. MRP now proposes dated requirements
   and can release material requisitions, but the Q1 procurement demonstration
   is isolated and does not continue the opening 2021 subledger.
-- **Production execution and capacity leveling:** MRP provides indicative
-  weekly production and operation requirements only. Define finite-capacity
-  scheduling, work-center calendars, labor allocation, production orders,
-  material issues, output/yield capture, and WIP accounting before execution.
+- **Production execution:** finite-capacity schedules now provide deterministic
+  work-centre and facility-labour calendars over MRP snapshots. Define
+  operational authorization, machine/skill calendars, production orders,
+  material reservations/issues, output/yield capture, quality, and WIP
+  accounting before execution.
+- **Scheduling calibration and optimization:** current dispatch rules,
+  calendars, maintenance, practical utilization, labour pooling, and downtime
+  are illustrative. Validate shift-specific staffing and machine data, and
+  compare heuristic schedules with governed operating plans before treating
+  them as feasible commitments.
 - **MRP policy calibration:** safety stock, batch/lot sizing, critical-material
   categories, and synthetic inventory demonstration factors are illustrative.
   Calibrate these against governed operating data before using plans as
@@ -132,3 +138,18 @@ proposals to procurement requisitions. Planning, matched stock scenarios,
 procurement receipt netting, and requisition release must be reverified against
 the current database revision; no completed test or migration results are
 asserted here.
+
+Phase 3C.4 corrects MRP standard-cost extension and adds run-scoped finite-
+capacity schedule projections over MRP runs. The heuristic is not an execution
+authorization or optimizer; verify migration, cost reconciliation, capacity
+bounds, matched policies, and preservation of opening subledgers on the final
+revision.
+
+Phase 3C.4-R adds independent persisted-schedule validation, SKU and
+customer-order service reporting, monthly setup/processing capacity rollups,
+and a matched A/B/C, sequencing-policy, capacity-sensitivity, and
+post-procurement demonstration. Remaining work includes batch-level material
+allocation/readiness proof, validated machine/operator calendars and skills,
+and review of synthetic capacity assumptions before schedules can inform
+production release. The validator reports these material-allocation limits as
+unsupported rather than claiming physical feasibility.
