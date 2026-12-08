@@ -31,7 +31,7 @@ from enterprisesim.commercial.quotation import generate, simulate_conversion
 from enterprisesim.commercial.quotation_config import load_quotation_config
 from enterprisesim.commercial.receivables import reconcile_opening, seed_opening_receivables
 from enterprisesim.config import load_config
-from enterprisesim.db import initialize_database, make_engine
+from enterprisesim.db import make_engine
 from enterprisesim.economics.config import load_economic_config
 from enterprisesim.economics.store import save_simulation
 from enterprisesim.manufacturing.active import activate
@@ -39,37 +39,54 @@ from enterprisesim.manufacturing.config import load_manufacturing_config
 from enterprisesim.manufacturing.seed import seed_manufacturing
 from enterprisesim.models import Company, JournalEntry
 from enterprisesim.reports import opening_balance_sheet
-from enterprisesim.seed import seed_database
 
 
 @pytest.fixture(scope="module")
-def credit_ready(tmp_path_factory):
+def credit_reference(
+    tmp_path_factory, seeded_database_template, sqlite_database_copy,
+    sqlite_database_cleanup,
+):
     database_path = tmp_path_factory.mktemp("credit") / "credit.db"
+    sqlite_database_copy(seeded_database_template, database_path)
     url = f"sqlite:///{database_path.as_posix()}"
-    initialize_database(url)
     engine = make_engine(url)
-    with Session(engine) as session:
-        seed_database(session, load_config())
-    with Session(engine) as session:
-        seed_manufacturing(session, load_config(), load_manufacturing_config())
-    with Session(engine) as session:
-        activate(session, load_config().name)
-    with Session(engine) as session:
-        save_simulation(session, load_economic_config(), "baseline", "credit-economics", 42)
-    with Session(engine) as session:
-        simulate_demand(session, load_config().name, "credit-economics", "credit-demand",
-                        date(2026, 1, 1), date(2026, 1, 31), 42, load_demand_config())
-    with Session(engine) as session:
-        run_pricing(session, "credit-demand", "credit-pricing", load_pricing_config())
-    with Session(engine) as session:
-        generate(session, "credit-pricing", "credit-quotes", date(2026, 2, 28), load_quotation_config())
-        simulate_conversion(session, "credit-quotes", 42)
-    with Session(engine) as session:
-        generate_orders(session, "credit-quotes", "credit-orders", date(2026, 2, 28))
-        generate_orders(session, "credit-quotes", "credit-orders-cancel", date(2026, 2, 28))
-        seed_opening_receivables(session, load_config().name)
-    yield engine
-    engine.dispose()
+    try:
+        with Session(engine) as session:
+            seed_manufacturing(session, load_config(), load_manufacturing_config())
+        with Session(engine) as session:
+            activate(session, load_config().name)
+        with Session(engine) as session:
+            save_simulation(session, load_economic_config(), "baseline", "credit-economics", 42)
+        with Session(engine) as session:
+            simulate_demand(session, load_config().name, "credit-economics", "credit-demand",
+                            date(2026, 1, 1), date(2026, 1, 31), 42, load_demand_config())
+        with Session(engine) as session:
+            run_pricing(session, "credit-demand", "credit-pricing", load_pricing_config())
+        with Session(engine) as session:
+            generate(session, "credit-pricing", "credit-quotes", date(2026, 2, 28), load_quotation_config())
+            simulate_conversion(session, "credit-quotes", 42)
+        with Session(engine) as session:
+            generate_orders(session, "credit-quotes", "credit-orders", date(2026, 2, 28))
+            generate_orders(session, "credit-quotes", "credit-orders-cancel", date(2026, 2, 28))
+            seed_opening_receivables(session, load_config().name)
+    finally:
+        engine.dispose()
+    try:
+        yield database_path
+    finally:
+        sqlite_database_cleanup(database_path)
+
+
+@pytest.fixture
+def credit_ready(credit_reference, tmp_path, sqlite_database_copy, sqlite_database_cleanup):
+    database_path = tmp_path / "credit.db"
+    sqlite_database_copy(credit_reference, database_path)
+    engine = make_engine(f"sqlite:///{database_path.as_posix()}")
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        sqlite_database_cleanup(database_path)
 
 
 def _snapshots(engine):

@@ -18,6 +18,7 @@ from enterprisesim.commercial.quotation_config import load_quotation_config
 from enterprisesim.commercial.quotation_models import Quotation, QuotationEvent, QuotationOpportunity
 from enterprisesim.commercial.quotation_reports import as_of, compare_strategies, export, summary
 from enterprisesim.config import load_config
+from enterprisesim.db import make_engine
 from enterprisesim.economics.config import load_economic_config
 from enterprisesim.economics.store import save_simulation
 from enterprisesim.manufacturing.active import activate
@@ -28,24 +29,62 @@ from enterprisesim.reports import opening_balance_sheet
 
 
 @pytest.fixture
-def ready(seeded):
-    with Session(seeded) as s:
-        seed_manufacturing(s, load_config(), load_manufacturing_config())
-    with Session(seeded) as s:
-        activate(s, load_config().name)
-    with Session(seeded) as s:
-        save_simulation(s, load_economic_config(), "baseline", "base", 42)
-    with Session(seeded) as s:
-        simulate_demand(s, load_config().name, "base", "demand", date(2026, 1, 1), date(2026, 1, 31), 42, load_demand_config())
-    for name, adjustment in (("normal", "0"), ("high", "0.15")):
-        cfg = load_pricing_config().model_dump(mode="json")
-        cfg["overrides"] = [{"sku": "*", "start": "2026-01-01", "end": "2026-12-31", "adjustment": adjustment}]
-        with Session(seeded) as s:
-            run_pricing(s, "demand", name, PricingConfig.model_validate(cfg))
-    for pricing, name in (("normal", "q-normal"), ("high", "q-high")):
-        with Session(seeded) as s:
-            generate(s, pricing, name, date(2026, 2, 28), load_quotation_config())
-    return seeded
+def ready(
+    quotation_reference, tmp_path, sqlite_database_copy, sqlite_database_cleanup,
+):
+    database_path = tmp_path / "quotation.db"
+    sqlite_database_copy(quotation_reference, database_path)
+    engine = make_engine(f"sqlite:///{database_path.as_posix()}")
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        sqlite_database_cleanup(database_path)
+
+
+@pytest.fixture(scope="module")
+def quotation_reference(
+    tmp_path_factory, seeded_database_template, sqlite_database_copy,
+    sqlite_database_cleanup,
+):
+    database_path = tmp_path_factory.mktemp("quotation-reference") / "quotation.db"
+    sqlite_database_copy(seeded_database_template, database_path)
+    engine = make_engine(f"sqlite:///{database_path.as_posix()}")
+    try:
+        with Session(engine) as session:
+            seed_manufacturing(session, load_config(), load_manufacturing_config())
+        with Session(engine) as session:
+            activate(session, load_config().name)
+        with Session(engine) as session:
+            save_simulation(session, load_economic_config(), "baseline", "base", 42)
+        with Session(engine) as session:
+            simulate_demand(
+                session, load_config().name, "base", "demand",
+                date(2026, 1, 1), date(2026, 1, 31), 42, load_demand_config(),
+            )
+        for name, adjustment in (("normal", "0"), ("high", "0.15")):
+            config_data = load_pricing_config().model_dump(mode="json")
+            config_data["overrides"] = [{
+                "sku": "*", "start": "2026-01-01", "end": "2026-12-31",
+                "adjustment": adjustment,
+            }]
+            with Session(engine) as session:
+                run_pricing(
+                    session, "demand", name,
+                    PricingConfig.model_validate(config_data),
+                )
+        for pricing, name in (("normal", "q-normal"), ("high", "q-high")):
+            with Session(engine) as session:
+                generate(
+                    session, pricing, name, date(2026, 2, 28),
+                    load_quotation_config(),
+                )
+    finally:
+        engine.dispose()
+    try:
+        yield database_path
+    finally:
+        sqlite_database_cleanup(database_path)
 
 
 def test_probability_and_benchmark_independence(ready):

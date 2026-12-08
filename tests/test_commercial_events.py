@@ -31,7 +31,7 @@ from enterprisesim.commercial.quotation import generate, simulate_conversion
 from enterprisesim.commercial.quotation_config import load_quotation_config
 from enterprisesim.commercial.receivables import reconcile_opening, seed_opening_receivables
 from enterprisesim.config import load_config
-from enterprisesim.db import initialize_database, make_engine
+from enterprisesim.db import make_engine
 from enterprisesim.economics.config import load_economic_config
 from enterprisesim.economics.store import save_simulation
 from enterprisesim.manufacturing.active import activate
@@ -40,18 +40,18 @@ from enterprisesim.manufacturing.models import CustomerProfile, ProductProfile
 from enterprisesim.manufacturing.seed import seed_manufacturing
 from enterprisesim.models import Company, Customer, JournalEntry, Product
 from enterprisesim.reports import opening_balance_sheet
-from enterprisesim.seed import seed_database
 
 
 @pytest.fixture(scope="module")
-def event_demo(tmp_path_factory):
+def event_demo_reference(
+    tmp_path_factory, seeded_database_template, sqlite_database_copy,
+    sqlite_database_cleanup,
+):
     database_path = tmp_path_factory.mktemp("commercial-events") / "events.db"
+    sqlite_database_copy(seeded_database_template, database_path)
     url = f"sqlite:///{database_path.as_posix()}"
-    initialize_database(url)
     engine = make_engine(url)
     config = load_config()
-    with Session(engine) as session:
-        seed_database(session, config)
     with Session(engine) as session:
         seed_manufacturing(session, config, load_manufacturing_config())
     with Session(engine) as session:
@@ -148,8 +148,8 @@ def event_demo(tmp_path_factory):
                 "balanced", date(2026, 3, 31),
             )
         session.commit()
-    yield {
-        "engine": engine,
+    reference = {
+        "database_path": database_path,
         "customers": customers,
         "products": products,
         "opening": opening,
@@ -159,6 +159,24 @@ def event_demo(tmp_path_factory):
         "receivables": receivables_before,
     }
     engine.dispose()
+    try:
+        yield reference
+    finally:
+        sqlite_database_cleanup(database_path)
+
+
+@pytest.fixture
+def event_demo(
+    event_demo_reference, tmp_path, sqlite_database_copy, sqlite_database_cleanup,
+):
+    database_path = tmp_path / "events.db"
+    sqlite_database_copy(event_demo_reference["database_path"], database_path)
+    engine = make_engine(f"sqlite:///{database_path.as_posix()}")
+    try:
+        yield {**event_demo_reference, "engine": engine}
+    finally:
+        engine.dispose()
+        sqlite_database_cleanup(database_path)
 
 
 def test_event_config_validation_and_reproducible_independent_streams(event_demo):
