@@ -118,6 +118,9 @@ def _line_and_order_population(
     cancelled_by_line: dict[int, int] = defaultdict(int)
     for cancellation in cancellation_rows:
         cancelled_by_line[cancellation.order_line_id] += cancellation.quantity
+    lines_by_order: dict[int, list[SalesOrderLine]] = defaultdict(list)
+    for line in line_rows:
+        lines_by_order[line.order_id].append(line)
 
     state_date = min(as_of, company_run.end_date)
     state_by_customer: dict[int, dict] = {}
@@ -127,10 +130,11 @@ def _line_and_order_population(
         decision = latest.get(order.id)
         status = "pending" if decision is None else decision.status
         reasons = [] if decision is None else json.loads(decision.reason_codes_json)
-        state = state_by_customer.setdefault(
-            order.customer_id,
-            customer_state_at(session, company_run.id, order.customer_id, state_date),
-        )
+        if order.customer_id not in state_by_customer:
+            state_by_customer[order.customer_id] = customer_state_at(
+                session, company_run.id, order.customer_id, state_date,
+            )
+        state = state_by_customer[order.customer_id]
         changed_risk = decision is not None and state["credit_risk"] != decision.risk_classification
         review_required = (
             "commercial_commitment_review" in reasons
@@ -153,7 +157,7 @@ def _line_and_order_population(
             "reason_codes": reasons,
             "eligibility": eligibility,
         })
-        for line in (item for item in line_rows if item.order_id == order.id):
+        for line in lines_by_order[order.id]:
             cancelled = cancelled_by_line[line.id]
             outstanding = line.ordered_quantity - cancelled
             if outstanding < 0:

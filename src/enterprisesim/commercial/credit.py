@@ -394,6 +394,7 @@ def _assess(
         balance = _reservation_balance(session, reservation, when)
         active[reservation.order_id] = balance
     created_count = 0
+    state_by_customer: dict[int, dict] = {}
     decision_counts: dict[str, int] = defaultdict(int)
     decision_values: dict[str, Decimal] = defaultdict(D)
     order_ids = sorted(
@@ -416,7 +417,9 @@ def _assess(
         reserved_before = totals[customer_id][1]
         exposure_before = exposure.current_gbp + exposure.overdue_1_30_gbp + exposure.overdue_31_plus_gbp + reserved_before
         customer_override = _effective_customer_override(policy, profile.code, when)
-        event_state = customer_state_at(session, demand.id, customer_id, when)
+        if customer_id not in state_by_customer:
+            state_by_customer[customer_id] = customer_state_at(session, demand.id, customer_id, when)
+        event_state = state_by_customer[customer_id]
         decision_data = _decide(policy, profile, exposure, customer_override, exposure_before,
                                 reserved_before, order_data["gbp_amount"],
                                 event_state["credit_risk"], event_state["credit_restricted"])
@@ -670,12 +673,14 @@ def credit_summary(session: Session, run_name: str, as_of: date) -> dict:
     customer_names = {customer.id: customer.name for customer in session.scalars(
         select(Customer).where(Customer.company_id == demand.company_id))}
     customer_data: dict[int, dict] = {}
+    state_by_customer: dict[int, dict] = {}
     for customer_id, exposure in exposure_rows.items():
         profile = profiles.get(customer_id)
         if profile is None or customer_id not in customer_names:
             raise ValueError("credit customer exposure or profile missing")
         override = _effective_customer_override(policy, profile.code, as_of)
         state = customer_state_at(session, demand.id, customer_id, as_of)
+        state_by_customer[customer_id] = state
         risk = (override.risk_classification if override and override.risk_classification
                 else state["credit_risk"])
         rule = policy.risk_rules[risk]
@@ -716,7 +721,9 @@ def credit_summary(session: Session, run_name: str, as_of: date) -> dict:
         values[status] += amount
         customer_id = data["customer_id"]
         customer = by_customer[customer_id]
-        state = customer_state_at(session, demand.id, customer_id, as_of)
+        if customer_id not in state_by_customer:
+            state_by_customer[customer_id] = customer_state_at(session, demand.id, customer_id, as_of)
+        state = state_by_customer[customer_id]
         if status == "approved" and (
             state["credit_restricted"] or state["credit_risk"] != profiles[customer_id].risk
         ):

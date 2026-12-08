@@ -262,32 +262,44 @@ def set_credit_status(session: Session, run_name: str, order_reference: str,
         order.credit_status = status
 
 
-def _event_state(session: Session, order: SalesOrder, when: date) -> str:
-    event = session.scalar(select(SalesOrderEvent).where(
-        SalesOrderEvent.order_id == order.id, SalesOrderEvent.event_date <= when)
-        .order_by(SalesOrderEvent.event_date.desc(), SalesOrderEvent.id.desc()).limit(1))
-    return event.value if event is not None else order.initial_credit_status
-
-
 def order_rows(session: Session, name: str, when: date) -> tuple[OrderRun, list[dict]]:
     run = checked_order_run(session, name)
     if when > run.horizon:
         raise ValueError("as-of date exceeds sales order run horizon")
     orders = session.scalars(select(SalesOrder).where(
         SalesOrder.run_id == run.id, SalesOrder.created_date <= when).order_by(SalesOrder.reference)).all()
-    rows = []
-    for order in orders:
+    lines_by_order = defaultdict(list)
+    state_by_order = {}
+    cancelled_by_line = defaultdict(int)
+    if orders:
         lines = session.execute(select(SalesOrderLine, ProductDivision).join(
+            SalesOrder, SalesOrder.id == SalesOrderLine.order_id).join(
             Product, Product.id == SalesOrderLine.product_id).join(
             ProductDivision, ProductDivision.id == Product.division_id).where(
-            SalesOrderLine.order_id == order.id).order_by(SalesOrderLine.id)).all()
-        credit_status = _event_state(session, order, when)
+            SalesOrder.run_id == run.id, SalesOrder.created_date <= when
+        ).order_by(SalesOrderLine.id)).all()
         for line, division in lines:
-            cancellations = session.scalars(select(SalesOrderCancellation).where(
-                SalesOrderCancellation.order_line_id == line.id,
-                SalesOrderCancellation.event_date <= when).order_by(
-                    SalesOrderCancellation.event_date, SalesOrderCancellation.id)).all()
-            cancelled = sum(event.quantity for event in cancellations)
+            lines_by_order[line.order_id].append((line, division))
+        events = session.scalars(select(SalesOrderEvent).join(
+            SalesOrder, SalesOrder.id == SalesOrderEvent.order_id).where(
+            SalesOrder.run_id == run.id, SalesOrder.created_date <= when,
+            SalesOrderEvent.event_date <= when
+        ).order_by(SalesOrderEvent.event_date, SalesOrderEvent.id)).all()
+        for event in events:
+            state_by_order[event.order_id] = event.value
+        cancellations = session.scalars(select(SalesOrderCancellation).join(
+            SalesOrderLine, SalesOrderLine.id == SalesOrderCancellation.order_line_id).join(
+            SalesOrder, SalesOrder.id == SalesOrderLine.order_id).where(
+            SalesOrder.run_id == run.id, SalesOrder.created_date <= when,
+            SalesOrderCancellation.event_date <= when
+        ).order_by(SalesOrderCancellation.event_date, SalesOrderCancellation.id)).all()
+        for cancellation in cancellations:
+            cancelled_by_line[cancellation.order_line_id] += cancellation.quantity
+    rows = []
+    for order in orders:
+        credit_status = state_by_order.get(order.id, order.initial_credit_status)
+        for line, division in lines_by_order[order.id]:
+            cancelled = cancelled_by_line[line.id]
             outstanding = line.ordered_quantity - cancelled
             if outstanding < 0:
                 raise ValueError(f"order quantity invariant violated: {order.reference}")

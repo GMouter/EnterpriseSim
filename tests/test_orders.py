@@ -3,7 +3,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from enterprisesim.commercial.demand import simulate_demand
@@ -13,6 +13,7 @@ from enterprisesim.commercial.order_models import (
     OrderRun,
     SalesOrder,
     SalesOrderCancellation,
+    SalesOrderEvent,
     SalesOrderLine,
 )
 from enterprisesim.commercial.order_reports import backlog_summary, capacity_exposure
@@ -128,6 +129,50 @@ def test_cancellation_and_credit_events_are_as_of_and_quantity_safe(ready_orders
         assert later["ordered_quantity"] == later["cancelled_quantity"] + later["outstanding_quantity"]
         assert later["credit_status"] == "released"
         assert later["commercial_status"] == ("cancelled" if line_quantity == 1 else "open")
+
+
+def test_order_rows_batches_temporal_events_and_isolates_runs(ready_orders):
+    with Session(ready_orders) as session:
+        generate_orders(session, "quotes", "orders", date(2026, 2, 28))
+        generate_orders(session, "quotes", "other", date(2026, 2, 28))
+        line = session.scalar(select(SalesOrderLine).join(SalesOrder).join(OrderRun).where(
+            OrderRun.name == "orders", SalesOrderLine.ordered_quantity >= 3).order_by(SalesOrderLine.id))
+        assert line is not None
+        order = session.get(SalesOrder, line.order_id)
+        event_date = max(order.created_date, date(2026, 2, 20))
+        session.add_all([
+            SalesOrderEvent(order_id=order.id, event_date=event_date, event_type="credit_status",
+                            value="released", reason="first"),
+            SalesOrderEvent(order_id=order.id, event_date=event_date, event_type="credit_status",
+                            value="on_hold", reason="second"),
+            SalesOrderEvent(order_id=order.id, event_date=date(2026, 2, 28), event_type="credit_status",
+                            value="released", reason="future"),
+            SalesOrderCancellation(order_line_id=line.id, event_date=event_date, quantity=1, reason="partial"),
+            SalesOrderCancellation(order_line_id=line.id, event_date=date(2026, 2, 28), quantity=1, reason="future"),
+        ])
+        session.flush()
+        statements = []
+
+        def capture(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().upper().startswith("SELECT"):
+                statements.append(statement.lower())
+
+        event.listen(ready_orders, "before_cursor_execute", capture)
+        try:
+            _, rows = order_rows(session, "orders", event_date)
+        finally:
+            event.remove(ready_orders, "before_cursor_execute", capture)
+        target = next(row for row in rows if row["order_id"] == order.id)
+        assert target["credit_status"] == "on_hold"
+        assert target["cancelled_quantity"] == 1
+        for table in ("sales_order_lines", "sales_order_events", "sales_order_cancellations"):
+            assert sum(f"from {table}" in statement for statement in statements) == 1
+        _, earlier = order_rows(session, "orders", event_date - timedelta(days=1))
+        assert all(row["order_id"] != order.id or row["cancelled_quantity"] == 0 for row in earlier)
+        _, later = order_rows(session, "orders", date(2026, 2, 28))
+        assert next(row for row in later if row["order_id"] == order.id)["cancelled_quantity"] == 2
+        _, other = order_rows(session, "other", date(2026, 2, 28))
+        assert all(row["cancelled_quantity"] == 0 and row["credit_status"] == "pending_approval" for row in other)
 
 
 def test_backlog_and_capacity_reports_are_read_only(ready_orders):

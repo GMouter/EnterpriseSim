@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections import defaultdict
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -50,12 +51,33 @@ def capture_inputs(session: Session, demand_name: str):
     return demand, economic, calculator, requests, observations, digest(json.dumps(serial, sort_keys=True))
 
 
-def observation(observations: list[EconomicObservation], code: str, when: date, historical: bool) -> EconomicObservation:
-    available = [o for o in observations if o.variable_code == code and o.month <= when and o.observation_date <= when
-                 and (o.release_date is not None and o.release_date <= when or o.release_date is None and not historical)]
-    if not available:
+class ObservationIndex:
+    """Run-local ordering of observations; equal keys retain input precedence."""
+
+    def __init__(self, observations: list[EconomicObservation]):
+        groups: dict[str, list[EconomicObservation]] = defaultdict(list)
+        for item in observations:
+            groups[item.variable_code].append(item)
+        self.by_variable = {
+            code: sorted(rows, key=lambda x: (x.month, x.observation_date, x.release_date or x.observation_date),
+                         reverse=True)
+            for code, rows in groups.items()
+        }
+
+
+def observation(observations: list[EconomicObservation] | ObservationIndex, code: str,
+                when: date, historical: bool) -> EconomicObservation:
+    if isinstance(observations, ObservationIndex):
+        candidates = observations.by_variable.get(code, ())
+    else:
+        candidates = sorted((o for o in observations if o.variable_code == code),
+                            key=lambda x: (x.month, x.observation_date, x.release_date or x.observation_date),
+                            reverse=True)
+    item = next((o for o in candidates if o.month <= when and o.observation_date <= when
+                 and (o.release_date is not None and o.release_date <= when or o.release_date is None and not historical)),
+                None)
+    if item is None:
         raise ValueError(f"missing point-in-time economic observation {code} at {when}")
-    item = max(available, key=lambda x: (x.month, x.observation_date, x.release_date or x.observation_date))
     if not math.isfinite(item.value) or item.value <= 0:
         raise ValueError(f"invalid positive economic index or FX rate: {code}")
     return item
@@ -63,7 +85,7 @@ def observation(observations: list[EconomicObservation], code: str, when: date, 
 
 def calculate_price(request: PurchaseRequest, profile: ProductProfile, customer: Customer,
                     customer_profile: CustomerProfile, standard: dict | None,
-                    observations: list[EconomicObservation], historical: bool, config: PricingConfig) -> dict:
+                    observations: list[EconomicObservation] | ObservationIndex, historical: bool, config: PricingConfig) -> dict:
     policy = config.product_policies.get(profile.sku, config.default_policy)
     when = request.request_date
     needed = {config.market_index, "steel_index", "electronics_index", "electricity_index"}
@@ -176,6 +198,7 @@ def run_pricing(session: Session, demand_name: str, name: str, config: PricingCo
         raise ValueError("invalid pricing run name")
     with session.begin():
         demand, economic, calculator, requests, observations, input_hash = capture_inputs(session, demand_name)
+        observation_index = ObservationIndex(observations)
         skus = set(session.scalars(select(ProductProfile.sku)))
         customers = set(session.scalars(select(CustomerProfile.code)))
         unknown = (set(config.product_policies) | set(config.local_reference_prices) | {o.sku for o in config.overrides if o.sku != "*"}) - skus
@@ -196,7 +219,7 @@ def run_pricing(session: Session, demand_name: str, name: str, config: PricingCo
             customer_profile = session.get(CustomerProfile, request.customer_id)
             if profile.sku not in standards:
                 standards[profile.sku] = calculator.calculate(profile.sku) if profile.product_type == "manufactured" else None
-            result = calculate_price(request, profile, customer, customer_profile, standards[profile.sku], observations,
+            result = calculate_price(request, profile, customer, customer_profile, standards[profile.sku], observation_index,
                                      economic.mode == "historical", config)
             session.add(PriceProposal(pricing_run_id=run_id, request_id=request.id,
                                       result_json=json.dumps(result, sort_keys=True, separators=(",", ":"))))

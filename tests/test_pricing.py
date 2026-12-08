@@ -12,7 +12,7 @@ from enterprisesim.cli import main
 from enterprisesim.commercial.demand import simulate_demand
 from enterprisesim.commercial.demand_config import load_demand_config
 from enterprisesim.commercial.demand_models import PurchaseRequest
-from enterprisesim.commercial.pricing import calculate_price, run_pricing
+from enterprisesim.commercial.pricing import ObservationIndex, calculate_price, observation, run_pricing
 from enterprisesim.commercial.pricing_config import PricingConfig, load_pricing_config
 from enterprisesim.commercial.pricing_reports import export, report, results, sensitivity
 from enterprisesim.config import load_config
@@ -113,6 +113,36 @@ def test_missing_fx_and_lookahead():
         row.release_date = date(2026, 1, 21)
     with pytest.raises(ValueError, match="point-in-time"):
         calculate_price(*args, True, load_pricing_config())
+
+
+def test_observation_index_preserves_temporal_selection_and_run_isolation():
+    def row(value, month, observed, released):
+        return EconomicObservation(variable_code="steel_index", value=value, month=month,
+                                   observation_date=observed, release_date=released)
+
+    jan = date(2026, 1, 1)
+    feb = date(2026, 2, 1)
+    observations = [
+        row(100, jan, jan, jan),
+        row(101, jan, jan, jan),
+        row(110, feb, feb, date(2026, 2, 10)),
+        row(120, feb, date(2026, 2, 5), None),
+        row(float("nan"), date(2026, 3, 1), date(2026, 3, 1), date(2026, 3, 1)),
+    ]
+    index = ObservationIndex(observations)
+    other = ObservationIndex([row(200, jan, jan, jan)])
+    for when in (jan, feb, date(2026, 2, 7), date(2026, 2, 10)):
+        for historical in (True, False):
+            assert observation(index, "steel_index", when, historical) is observation(
+                observations, "steel_index", when, historical)
+    assert observation(index, "steel_index", jan, True) is observations[0]
+    assert observation(index, "steel_index", date(2026, 2, 7), True) is observations[0]
+    assert observation(index, "steel_index", date(2026, 2, 7), False) is observations[3]
+    assert observation(other, "steel_index", jan, True).value == 200
+    with pytest.raises(ValueError, match="missing point-in-time"):
+        observation(index, "steel_index", date(2025, 12, 31), True)
+    with pytest.raises(ValueError, match="invalid positive"):
+        observation(index, "steel_index", date(2026, 3, 1), True)
 
 
 def test_usd_gbp_and_annual_rate_not_monthly_inflation():

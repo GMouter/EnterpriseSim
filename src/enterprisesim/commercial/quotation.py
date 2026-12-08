@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from enterprisesim.commercial.demand_models import CompanySimulationRun
 from enterprisesim.commercial.events import customer_state_at
-from enterprisesim.commercial.pricing import capture_inputs, observation
+from enterprisesim.commercial.pricing import ObservationIndex, capture_inputs, observation
 from enterprisesim.commercial.pricing_models import PriceProposal, PricingRun
 from enterprisesim.commercial.pricing_reports import results as pricing_results
 from enterprisesim.commercial.quotation_config import QuotationConfig, canonical_config
@@ -73,6 +73,8 @@ def generate(session: Session, pricing_name: str, run_name: str, horizon: date, 
         session.add(run)
         session.flush()
         request_map = {r.id: r for r in requests}
+        observation_index = ObservationIndex(observations)
+        states: dict[tuple[int, date], dict] = {}
         for proposal in proposals:
             request = request_map[proposal.request_id]
             row = json.loads(proposal.result_json)
@@ -88,15 +90,18 @@ def generate(session: Session, pricing_name: str, run_name: str, horizon: date, 
                 raise ValueError("negative price sensitivity")
             if customer.size not in config.relationship_by_size or customer.region not in config.market_region_factor:
                 raise ValueError("customer size or region is not covered by quotation configuration")
-            market_obs = observation(observations, config.market_index, request.request_date, economic.mode == "historical")
+            market_obs = observation(observation_index, config.market_index, request.request_date, economic.mode == "historical")
             market_gbp = (request.reference_price * Decimal(str(market_obs.value)) / 100 *
                           Decimal(str(config.market_region_factor[customer.region])))
             if market_gbp <= 0:
                 raise ValueError("invalid market benchmark")
             # Compare unrounded synthetic GBP benchmark with the GBP-equivalent offer.
             offer_gbp = Decimal(row["gbp_equivalent_unit"])
-            customer_state = customer_state_at(
-                session, demand.id, request.customer_id, request.request_date)
+            state_key = (request.customer_id, request.request_date)
+            if state_key not in states:
+                states[state_key] = customer_state_at(
+                    session, demand.id, request.customer_id, request.request_date)
+            customer_state = states[state_key]
             probability = acceptance_probability(float(offer_gbp / market_gbp), float(customer.price_sensitivity),
                                                  float(product.pricing_sensitivity) *
                                                  float(customer_state["price_sensitivity_multiplier"]),
