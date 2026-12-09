@@ -92,6 +92,8 @@ dates, policy snapshots, and input fingerprints. Result rows are run-scoped;
 released material plans link to procurement requisitions. MRP rows are planning
 records, not stock movements, reservations, production orders, or journal
 entries. See [MRP](mrp.md) for the calculation and temporal boundaries.
+An optional `mrp_commitment_snapshots` row records the execution branch and
+dated released-production input used by one MRP run.
 
 Phase 3C.4 adds `production_schedule_runs`,
 `production_schedule_batches`, `production_schedule_batch_orders`,
@@ -105,3 +107,21 @@ reservations, inventory movements, or accounting entries. MRP order lines
 separately retain existing inventory carrying value, incremental planned
 standard cost, and unsupported cost exposure. See
 [production scheduling](scheduling.md) for assumptions and validation rules.
+
+Phase 3C.5A adds `manufacturing_execution_runs`, `production_orders`,
+`production_order_pegging`, `production_order_operations`,
+`production_material_requirements`, `production_material_reservations`,
+`production_order_events`, and `production_release_audits`. Execution runs
+retain source schedule/MRP/commercial/credit/manufacturing/procurement lineage,
+an isolated inventory-run link, effective configuration and input fingerprints.
+`execution_plan_revisions` records revision 1 for each run, its source MRP and
+schedule, effective date and input hash; generated production orders link to
+that revision. Subsequent revision activation is not yet implemented.
+Production orders are generated only for scheduled batches and freeze their
+effective BOM, routing, and customer-order pegging. Dated events preserve
+release blocks, release, and explicit cancellation. Physical reservation
+records link back to immutable inventory reservation events; they do not
+change stock quantities, carrying values, or journal lines. Release audits
+capture physical inventory hashes before/after. See
+[production order release](production-execution.md) for release gates,
+quantity derivation, isolation, reporting, and exclusions.

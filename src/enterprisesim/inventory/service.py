@@ -43,6 +43,10 @@ RAW_MATERIALS_VALUE = Decimal("4000000.00")
 WORK_IN_PROGRESS_VALUE = Decimal("3000000.00")
 FINISHED_GOODS_VALUE = Decimal("5000000.00")
 OPENING_PROVENANCE = "synthetic 2021 opening allocation"
+
+
+class InventoryAvailabilityError(ValueError):
+    """Reservation request exceeds usable physical stock."""
 ZERO = Decimal(0)
 CENT = Decimal(".01")
 QUANTITY_QUANTUM = Decimal(".000001")
@@ -1034,46 +1038,65 @@ def reserve_inventory(
     quantity: Decimal, effective_date: date, reason: str,
 ) -> int:
     with session.begin():
-        run, item = _get_context(session, run_key, item_code, facility_id, effective_date)
-        quantity = _quantity(item, quantity)
-        if not reservation_key or not source_reference or not reason:
-            raise ValueError("reservation key, source reference and reason are required")
-        location = _get_location(session, run, facility_id, location_code)
-        existing = session.scalar(select(InventoryReservation).where(
-            InventoryReservation.run_id == run.id,
-            InventoryReservation.reservation_key == reservation_key,
-        ))
-        if existing is not None:
-            first = session.scalar(select(InventoryReservationEvent).where(
-                InventoryReservationEvent.reservation_id == existing.id,
-                InventoryReservationEvent.action == "reserve",
-            ).order_by(InventoryReservationEvent.effective_date, InventoryReservationEvent.id))
-            if (
-                existing.item_id != item.id or existing.facility_id != facility_id
-                or existing.location_id != location.id or existing.source_reference != source_reference
-                or existing.created_date != effective_date or first is None
-                or first.quantity != quantity or first.reason != reason
-            ):
-                raise ValueError("reservation key was reused with different input")
-            return existing.id
-        _check_chronology(session, run, effective_date)
-        _, location_balance = _pool_and_location(session, run, item, facility_id, location)
-        if quantity > _available(session, run, item, facility_id, location, location_balance, effective_date):
-            raise ValueError("reservation exceeds available non-quarantined inventory")
-        reservation = InventoryReservation(
-            run_id=run.id, item_id=item.id, facility_id=facility_id,
-            location_id=location.id, reservation_key=reservation_key,
-            source_reference=source_reference, created_date=effective_date,
+        return reserve_inventory_in_transaction(
+            session, run_key, item_code, facility_id, location_code, reservation_key,
+            source_reference, quantity, effective_date, reason,
         )
-        session.add(reservation)
-        session.flush()
-        session.add(InventoryReservationEvent(
-            run_id=run.id, reservation_id=reservation.id, action="reserve",
-            effective_date=effective_date, idempotency_key=f"RESERVE:{reservation_key}",
-            quantity=quantity, reason=reason,
-        ))
-        session.flush()
-        return reservation.id
+
+
+def reserve_inventory_in_transaction(
+    session: Session, run_key: str, item_code: str, facility_id: int,
+    location_code: str, reservation_key: str, source_reference: str,
+    quantity: Decimal, effective_date: date, reason: str,
+) -> int:
+    """Create one reservation inside a caller-owned transaction."""
+    if not session.in_transaction():
+        raise RuntimeError("reservation transaction is not active")
+    run, item = _get_context(session, run_key, item_code, facility_id, effective_date)
+    quantity = _quantity(item, quantity)
+    if not reservation_key or not source_reference or not reason:
+        raise ValueError("reservation key, source reference and reason are required")
+    location = _get_location(session, run, facility_id, location_code)
+    existing = session.scalar(select(InventoryReservation).where(
+        InventoryReservation.run_id == run.id,
+        InventoryReservation.reservation_key == reservation_key,
+    ))
+    if existing is not None:
+        first = session.scalar(select(InventoryReservationEvent).where(
+            InventoryReservationEvent.reservation_id == existing.id,
+            InventoryReservationEvent.action == "reserve",
+        ).order_by(InventoryReservationEvent.effective_date, InventoryReservationEvent.id))
+        if (
+            existing.item_id != item.id or existing.facility_id != facility_id
+            or existing.location_id != location.id or existing.source_reference != source_reference
+            or existing.created_date != effective_date or first is None
+            or first.quantity != quantity or first.reason != reason
+        ):
+            raise ValueError("reservation key was reused with different input")
+        return existing.id
+    _check_chronology(session, run, effective_date)
+    pool, location_balance = _pool_and_location(session, run, item, facility_id, location)
+    locked_pool = session.scalar(
+        select(InventoryBalance).where(InventoryBalance.id == pool.id).with_for_update()
+    )
+    if locked_pool is None:
+        raise ValueError("inventory balance disappeared during reservation")
+    if quantity > _available(session, run, item, facility_id, location, location_balance, effective_date):
+        raise InventoryAvailabilityError("reservation exceeds available non-quarantined inventory")
+    reservation = InventoryReservation(
+        run_id=run.id, item_id=item.id, facility_id=facility_id,
+        location_id=location.id, reservation_key=reservation_key,
+        source_reference=source_reference, created_date=effective_date,
+    )
+    session.add(reservation)
+    session.flush()
+    session.add(InventoryReservationEvent(
+        run_id=run.id, reservation_id=reservation.id, action="reserve",
+        effective_date=effective_date, idempotency_key=f"RESERVE:{reservation_key}",
+        quantity=quantity, reason=reason,
+    ))
+    session.flush()
+    return reservation.id
 
 
 def release_inventory_reservation(
@@ -1081,45 +1104,58 @@ def release_inventory_reservation(
     quantity: Decimal, effective_date: date, idempotency_key: str, reason: str,
 ) -> int:
     with session.begin():
-        run = session.scalar(select(InventoryRun).where(InventoryRun.run_key == run_key))
-        if run is None or run.run_type == "opening":
-            raise ValueError("mutable inventory run not found")
-        if effective_date < run.start_date or (run.end_date is not None and effective_date > run.end_date):
-            raise ValueError("reservation release date is outside the inventory run")
-        if not idempotency_key or not reason:
-            raise ValueError("release idempotency key and reason are required")
-        existing_event = session.scalar(select(InventoryReservationEvent).where(
-            InventoryReservationEvent.run_id == run.id,
-            InventoryReservationEvent.idempotency_key == idempotency_key,
-        ))
-        reservation = session.scalar(select(InventoryReservation).where(
-            InventoryReservation.run_id == run.id,
-            InventoryReservation.reservation_key == reservation_key,
-        ))
-        if reservation is None:
-            raise ValueError(f"reservation not found: {reservation_key}")
-        if existing_event is not None:
-            if (existing_event.reservation_id != reservation.id or existing_event.action != "release"
-                    or existing_event.quantity != quantity or existing_event.effective_date != effective_date
-                    or existing_event.reason != reason):
-                raise ValueError("reservation event idempotency key was reused with different input")
-            return existing_event.id
-        _check_chronology(session, run, effective_date)
-        item = session.get(InventoryItem, reservation.item_id)
-        quantity = _quantity(item, quantity)
-        events = session.scalars(select(InventoryReservationEvent).where(
-            InventoryReservationEvent.reservation_id == reservation.id,
-            InventoryReservationEvent.effective_date <= effective_date,
-        )).all()
-        active = sum(
-            (event.quantity if event.action == "reserve" else -event.quantity for event in events), ZERO)
-        if quantity > active:
-            raise ValueError("reservation release exceeds its active quantity")
-        event = InventoryReservationEvent(
-            run_id=run.id, reservation_id=reservation.id, action="release",
-            effective_date=effective_date, idempotency_key=idempotency_key,
-            quantity=quantity, reason=reason,
+        return release_inventory_reservation_in_transaction(
+            session, run_key, reservation_key, quantity, effective_date,
+            idempotency_key, reason,
         )
-        session.add(event)
-        session.flush()
-        return event.id
+
+
+def release_inventory_reservation_in_transaction(
+    session: Session, run_key: str, reservation_key: str,
+    quantity: Decimal, effective_date: date, idempotency_key: str, reason: str,
+) -> int:
+    """Append a reservation release inside a caller-owned transaction."""
+    if not session.in_transaction():
+        raise RuntimeError("reservation transaction is not active")
+    run = session.scalar(select(InventoryRun).where(InventoryRun.run_key == run_key))
+    if run is None or run.run_type == "opening":
+        raise ValueError("mutable inventory run not found")
+    if effective_date < run.start_date or (run.end_date is not None and effective_date > run.end_date):
+        raise ValueError("reservation release date is outside the inventory run")
+    if not idempotency_key or not reason:
+        raise ValueError("release idempotency key and reason are required")
+    existing_event = session.scalar(select(InventoryReservationEvent).where(
+        InventoryReservationEvent.run_id == run.id,
+        InventoryReservationEvent.idempotency_key == idempotency_key,
+    ))
+    reservation = session.scalar(select(InventoryReservation).where(
+        InventoryReservation.run_id == run.id,
+        InventoryReservation.reservation_key == reservation_key,
+    ).with_for_update())
+    if reservation is None:
+        raise ValueError(f"reservation not found: {reservation_key}")
+    if existing_event is not None:
+        if (existing_event.reservation_id != reservation.id or existing_event.action != "release"
+                or existing_event.quantity != quantity or existing_event.effective_date != effective_date
+                or existing_event.reason != reason):
+            raise ValueError("reservation event idempotency key was reused with different input")
+        return existing_event.id
+    _check_chronology(session, run, effective_date)
+    item = session.get(InventoryItem, reservation.item_id)
+    quantity = _quantity(item, quantity)
+    events = session.scalars(select(InventoryReservationEvent).where(
+        InventoryReservationEvent.reservation_id == reservation.id,
+        InventoryReservationEvent.effective_date <= effective_date,
+    )).all()
+    active = sum(
+        (event.quantity if event.action == "reserve" else -event.quantity for event in events), ZERO)
+    if quantity > active:
+        raise ValueError("reservation release exceeds its active quantity")
+    event = InventoryReservationEvent(
+        run_id=run.id, reservation_id=reservation.id, action="release",
+        effective_date=effective_date, idempotency_key=idempotency_key,
+        quantity=quantity, reason=reason,
+    )
+    session.add(event)
+    session.flush()
+    return event.id

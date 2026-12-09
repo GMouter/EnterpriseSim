@@ -191,6 +191,8 @@ def cancel_order_line(session: Session, run_name: str, order_reference: str, sku
     if quantity <= 0 or not reason.strip():
         raise ValueError("cancellation quantity must be positive and reason is required")
     with session.begin():
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         run = checked_order_run(session, run_name)
         if when > run.horizon:
             raise ValueError("cancellation date exceeds order run horizon")
@@ -201,7 +203,7 @@ def cancel_order_line(session: Session, run_name: str, order_reference: str, sku
         if when < order.created_date:
             raise ValueError("cancellation precedes order creation")
         line = session.scalar(select(SalesOrderLine).where(
-            SalesOrderLine.order_id == order.id, SalesOrderLine.sku == sku))
+            SalesOrderLine.order_id == order.id, SalesOrderLine.sku == sku).with_for_update())
         if line is None:
             raise ValueError("sales order line not found")
         previous = session.scalar(select(SalesOrderCancellation).join(SalesOrderLine).where(

@@ -87,3 +87,13 @@ and facility-labour calendars, validates operation precedence and capacity, and
 does not release production or reserve inventory. See
 [production scheduling](scheduling.md) for its synthetic calendar,
 material-readiness semantics, CLI, and limitations.
+
+The execution package creates immutable production-order input snapshots from
+scheduled batches and authorizes dated release only after commercial/credit
+checks and physical stock allocation. It uses caller-transaction inventory
+reservation helpers so a material reservation set and release event persist
+together or roll back together. Cancellation releases active reservations but
+does not undo event history. Separate compatible inventory runs isolate
+alternative execution policies. No production operation, material issue,
+inventory value change, WIP, finished goods, revenue, or accounting journal is
+created. See [production order release](production-execution.md).

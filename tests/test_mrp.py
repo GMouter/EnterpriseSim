@@ -9,18 +9,39 @@ from sqlalchemy.orm import Session
 from enterprisesim.cli import main
 from enterprisesim.commercial.credit import assess_credit, generate_demonstration_snapshot
 from enterprisesim.commercial.credit_config import load_credit_config
-from enterprisesim.commercial.credit_models import CreditDecision
+from enterprisesim.commercial.credit_models import CreditDecision, CreditRun
 from enterprisesim.commercial.demand import simulate_demand
 from enterprisesim.commercial.demand_config import load_demand_config
+from enterprisesim.commercial.event_models import CustomerStateProjection
 from enterprisesim.commercial.orders import generate_orders
-from enterprisesim.commercial.order_models import SalesOrderLine
+from enterprisesim.commercial.order_models import OrderRun, SalesOrder, SalesOrderLine
+from enterprisesim.commercial.demand_models import CompanySimulationRun
 from enterprisesim.commercial.pricing import run_pricing
 from enterprisesim.commercial.pricing_config import load_pricing_config
 from enterprisesim.commercial.quotation import generate, simulate_conversion
 from enterprisesim.commercial.quotation_config import load_quotation_config
 from enterprisesim.commercial.receivables import reconcile_opening, seed_opening_receivables
 from enterprisesim.config import load_config
-from enterprisesim.db import initialize_database, make_engine
+from enterprisesim.db import make_engine
+from enterprisesim.execution.config import load_execution_config
+from enterprisesim.execution.models import (
+    ManufacturingExecutionRun,
+    ProductionMaterialRequirement,
+    ProductionMaterialReservation,
+    ProductionOrder,
+    ProductionOrderEvent,
+    ProductionOrderPegging,
+    ProductionReleaseAudit,
+)
+from enterprisesim.execution.service import (
+    cancel_released_production_order,
+    create_execution_run,
+    generate_production_orders,
+    production_execution_report,
+    release_production_orders,
+    run_production_release_demonstration,
+    validate_production_execution,
+)
 from enterprisesim.economics.config import load_economic_config
 from enterprisesim.economics.store import save_simulation
 from enterprisesim.inventory.models import InventoryItem, InventoryLocation, InventoryWarehouse
@@ -28,6 +49,7 @@ from enterprisesim.inventory.reports import inventory_snapshot, reconcile_openin
 from enterprisesim.inventory.service import (
     OPENING_RUN_KEY,
     create_inventory_run,
+    receive_inventory,
     receive_inventory,
     seed_opening_inventory,
 )
@@ -53,7 +75,6 @@ from enterprisesim.procurement.service import (
     seed_supplier_commercial_profiles,
 )
 from enterprisesim.reports import opening_balance_sheet
-from enterprisesim.seed import seed_database
 from enterprisesim.scheduling.config import CapacityOverrides, load_scheduling_config
 from enterprisesim.scheduling.models import (
     ScheduleBatch,
@@ -74,14 +95,15 @@ HORIZON = date(2026, 3, 31)
 
 
 @pytest.fixture(scope="module")
-def mrp_ready(tmp_path_factory):
+def mrp_reference(
+    tmp_path_factory, seeded_database_template, sqlite_database_copy,
+    sqlite_database_cleanup,
+):
     database_path = tmp_path_factory.mktemp("mrp") / "mrp.db"
+    sqlite_database_copy(seeded_database_template, database_path)
     url = f"sqlite:///{database_path.as_posix()}"
-    initialize_database(url)
     engine = make_engine(url)
     company = load_config()
-    with Session(engine) as session:
-        seed_database(session, company)
     with Session(engine) as session:
         seed_manufacturing(session, company, load_manufacturing_config())
     with Session(engine) as session:
@@ -119,8 +141,23 @@ def mrp_ready(tmp_path_factory):
             session, company.name, "mrp-release-stock", date(2026, 1, 1),
             end_date=date(2026, 6, 30),
         )
-    yield engine
     engine.dispose()
+    try:
+        yield database_path
+    finally:
+        sqlite_database_cleanup(database_path)
+
+
+@pytest.fixture
+def mrp_ready(mrp_reference, tmp_path, sqlite_database_copy, sqlite_database_cleanup):
+    database_path = tmp_path / "mrp.db"
+    sqlite_database_copy(mrp_reference, database_path)
+    engine = make_engine(f"sqlite:///{database_path.as_posix()}")
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+        sqlite_database_cleanup(database_path)
 
 
 def _plan(session, name="mrp-plan", inventory_run="mrp-empty-stock"):
@@ -130,6 +167,8 @@ def _plan(session, name="mrp-plan", inventory_run="mrp-empty-stock"):
 
 
 def test_mrp_configuration_cli_and_planning_reconciliation(mrp_ready, capsys):
+    assert main(["validate-production-release-config"]) == 0
+    assert load_execution_config().version in capsys.readouterr().out
     assert main(["validate-mrp-config"]) == 0
     assert load_mrp_config().version in capsys.readouterr().out
     assert main(["validate-scheduling-config"]) == 0
@@ -224,6 +263,49 @@ def test_mrp_as_of_replay_and_future_credit_decisions_are_excluded(mrp_ready):
         assert after_future["input_hash"] == initial["input_hash"]
         assert after_future["credit_categories"] == initial["credit_categories"]
         assert credit_run_id is not None
+
+
+def test_mrp_customer_lookup_is_per_call_and_observes_state_changes(mrp_ready, monkeypatch):
+    import enterprisesim.mrp.service as service
+
+    original = service.customer_state_at
+    calls = []
+
+    def tracked(session, run_id, customer_id, when):
+        state = original(session, run_id, customer_id, when)
+        calls.append((run_id, customer_id, when, state["credit_restricted"]))
+        return state
+
+    monkeypatch.setattr(service, "customer_state_at", tracked)
+    with Session(mrp_ready) as session:
+        order_run = session.scalar(select(OrderRun).where(OrderRun.name == "mrp-orders"))
+        credit_run = session.scalar(select(CreditRun).where(CreditRun.name == "mrp-credit"))
+        company_run = session.get(CompanySimulationRun, order_run.company_run_id)
+        service._line_and_order_population(session, order_run, credit_run, AS_OF, HORIZON, company_run)
+        first = list(calls)
+        assert len(first) == len({row[:3] for row in first})
+        projection = session.scalar(select(CustomerStateProjection).where(
+            CustomerStateProjection.company_run_id == company_run.id,
+            CustomerStateProjection.customer_id == first[0][1],
+            CustomerStateProjection.effective_date <= AS_OF,
+        ).order_by(CustomerStateProjection.effective_date.desc(), CustomerStateProjection.sequence.desc()))
+        if projection is None:
+            projection = CustomerStateProjection(
+                company_run_id=company_run.id, customer_id=first[0][1],
+                effective_date=AS_OF, sequence=0, activity_status="active",
+                demand_multiplier=Decimal(1), relationship_delta=Decimal(0),
+                price_sensitivity_multiplier=Decimal(1), credit_risk="high",
+                credit_restricted=not first[0][3],
+            )
+            session.add(projection)
+        else:
+            projection.credit_restricted = not projection.credit_restricted
+        session.flush()
+        calls.clear()
+        service._line_and_order_population(session, order_run, credit_run, AS_OF, HORIZON, company_run)
+        assert len(calls) == len({row[:3] for row in calls})
+        updated = next(row for row in calls if row[1] == projection.customer_id)
+        assert updated[3] != first[0][3]
 
 
 def test_mrp_inventory_netting_stays_in_its_run_branch(mrp_ready):
@@ -611,3 +693,335 @@ def test_independent_schedule_validator_detects_persisted_corruption(mrp_ready):
                    for note in validation["unsupported_conditions"])
         material_plan.projected_shortage = shortage
         material_plan.proposed_quantity = proposed
+
+
+def test_execution_run_generation_and_empty_stock_release_are_idempotent(mrp_ready):
+    with Session(mrp_ready) as session:
+        _plan(session, "execution-source", "mrp-empty-stock")
+        schedule_production(
+            session, "execution-schedule", "execution-source", AS_OF, HORIZON,
+        )
+        before = inventory_snapshot(session, "mrp-empty-stock", AS_OF)
+        journal_count = session.scalar(select(func.count()).select_from(JournalEntry))
+        session.commit()
+        created = create_execution_run(
+            session, "execution-test", "execution-schedule",
+            config=load_execution_config(),
+        )
+        replay = create_execution_run(
+            session, "execution-test", "execution-schedule",
+            config=load_execution_config(),
+        )
+        assert created["idempotent_replay"] is False
+        assert replay["idempotent_replay"] is True
+        generated = generate_production_orders(session, "execution-test")
+        replayed = generate_production_orders(session, "execution-test")
+        assert generated["production_orders_created"] > 0
+        assert replayed["idempotent_replay"] is True
+        assert session.scalar(select(func.count()).select_from(ProductionMaterialRequirement)) > 0
+        execution_run = session.scalar(select(ManufacturingExecutionRun).where(
+            ManufacturingExecutionRun.name == "execution-test"
+        ))
+        assert execution_run is not None
+        pegging = session.scalar(select(ProductionOrderPegging).join(
+            ProductionOrder,
+            ProductionOrder.id == ProductionOrderPegging.production_order_id,
+        ).where(ProductionOrder.execution_run_id == execution_run.id))
+        assert pegging is not None
+        session.add(CustomerStateProjection(
+            company_run_id=execution_run.company_simulation_run_id,
+            customer_id=session.get(SalesOrder, pegging.order_id).customer_id,
+            event_id=None,
+            effective_date=AS_OF,
+            sequence=1,
+            activity_status="active",
+            demand_multiplier=Decimal(1),
+            relationship_delta=Decimal(0),
+            price_sensitivity_multiplier=Decimal(1),
+            credit_risk="high",
+            credit_restricted=True,
+        ))
+
+        session.commit()
+        released = release_production_orders(session, "execution-test", AS_OF)
+        assert released["orders_released"] == 0
+        assert released["blocked_counts"].get("commercially_blocked", 0) > 0
+        assert released["inventory_physical_quantity_unchanged"] is True
+        assert released["inventory_carrying_value_unchanged"] is True
+        event_count = session.scalar(select(func.count()).select_from(ProductionOrderEvent))
+        session.commit()
+        replay_release = release_production_orders(session, "execution-test", AS_OF)
+        assert replay_release["orders_released"] == 0
+        assert session.scalar(select(func.count()).select_from(ProductionOrderEvent)) == event_count
+        after = inventory_snapshot(session, "mrp-empty-stock", AS_OF)
+        assert before["pools"] == after["pools"]
+        assert before["locations"] == after["locations"]
+        assert session.scalar(select(func.count()).select_from(ProductionReleaseAudit)) == 0
+        assert session.scalar(select(func.count()).select_from(ManufacturingExecutionRun)) == 1
+        assert validate_production_execution(
+            session, "execution-test", AS_OF,
+        )["valid"] is True
+        assert production_execution_report(
+            session, "execution-test", AS_OF,
+        )["order_count"] == generated["production_orders_created"]
+        assert session.scalar(select(func.count()).select_from(JournalEntry)) == journal_count
+
+
+def test_execution_release_is_atomic_and_cancellation_releases_stock(mrp_ready):
+    with Session(mrp_ready) as session:
+        _plan(session, "execution-release-source", "mrp-release-stock")
+        schedule_production(
+            session, "execution-release-schedule", "execution-release-source", AS_OF, HORIZON,
+        )
+        session.commit()
+        create_execution_run(
+            session, "execution-release-test", "execution-release-schedule",
+        )
+        generate_production_orders(session, "execution-release-test")
+        orders = session.scalars(select(ProductionOrder).where(
+            ProductionOrder.execution_run_id == session.scalar(
+                select(ManufacturingExecutionRun.id).where(
+                    ManufacturingExecutionRun.name == "execution-release-test"
+                )
+            )
+        ).order_by(ProductionOrder.planned_start_at, ProductionOrder.reference)).all()
+        assert orders
+        order = orders[0]
+        order_id = order.id
+        order_reference = order.reference
+        requirements = session.scalars(select(ProductionMaterialRequirement).where(
+            ProductionMaterialRequirement.production_order_id == order.id,
+            ProductionMaterialRequirement.requirement_type.in_(["raw_material", "purchased_component"]),
+        ).order_by(ProductionMaterialRequirement.sequence)).all()
+        assert requirements
+        receipt_data = []
+        for requirement in requirements:
+            item = session.get(InventoryItem, requirement.inventory_item_id)
+            assert item is not None
+            preferred_location_type = (
+                "material_storage" if item.category == "raw_materials" else "component_storage"
+            )
+            location = session.scalar(select(InventoryLocation).join(
+                InventoryWarehouse,
+                InventoryWarehouse.id == InventoryLocation.warehouse_id,
+            ).where(
+                InventoryWarehouse.facility_id == requirement.facility_id,
+                InventoryLocation.location_type == preferred_location_type,
+            ).order_by(InventoryWarehouse.code, InventoryLocation.code))
+            if location is None:
+                location = session.scalar(select(InventoryLocation).join(
+                    InventoryWarehouse,
+                    InventoryWarehouse.id == InventoryLocation.warehouse_id,
+                ).where(
+                    InventoryWarehouse.facility_id == requirement.facility_id,
+                    InventoryLocation.location_type == "production_staging",
+                ).order_by(InventoryWarehouse.code, InventoryLocation.code))
+            assert location is not None
+            receipt_data.append((
+                item.item_code, requirement.facility_id, location.code,
+                requirement.required_quantity,
+            ))
+        journal_count = session.scalar(select(func.count()).select_from(JournalEntry))
+        session.commit()
+
+    first_receipt = receipt_data[0]
+    with Session(mrp_ready) as session:
+        receive_inventory(
+            session, "mrp-release-stock", first_receipt[0], first_receipt[1],
+            first_receipt[2], first_receipt[3], Decimal("1.00"), AS_OF,
+            "execution-partial-receipt-0", "execution atomicity test",
+        )
+    with Session(mrp_ready) as session:
+        blocked = release_production_orders(
+            session, "execution-release-test", AS_OF,
+            order_references=[order_reference],
+        )
+        assert blocked["orders_released"] == 0
+        assert session.scalar(select(func.count()).select_from(ProductionMaterialReservation)) == 0
+        session.commit()
+
+    for index, (item_code, facility_id, location_code, quantity) in enumerate(receipt_data[1:], start=1):
+        with Session(mrp_ready) as session:
+            receive_inventory(
+                session, "mrp-release-stock", item_code, facility_id, location_code,
+                quantity, Decimal("1.00"), AS_OF,
+                f"execution-full-receipt-{index}", "execution reservation test",
+            )
+    with Session(mrp_ready) as session:
+        released = release_production_orders(
+            session, "execution-release-test", AS_OF,
+            order_references=[order_reference],
+        )
+        assert released["orders_released"] == 1
+        assert released["inventory_physical_quantity_unchanged"] is True
+        session.commit()
+        reservations = session.scalars(select(ProductionMaterialReservation).where(
+            ProductionMaterialReservation.production_order_id == order_id
+        )).all()
+        assert len(reservations) == len(receipt_data)
+        before_cancel = inventory_snapshot(session, "mrp-release-stock", AS_OF)
+        session.commit()
+
+    with Session(mrp_ready) as session:
+        requirement = session.scalar(select(ProductionMaterialRequirement).where(
+            ProductionMaterialRequirement.production_order_id == order_id,
+            ProductionMaterialRequirement.bom_line_id.is_not(None),
+        ).order_by(ProductionMaterialRequirement.sequence))
+        reservation = session.scalar(select(ProductionMaterialReservation).where(
+            ProductionMaterialReservation.requirement_id == requirement.id))
+        item = session.get(InventoryItem, requirement.inventory_item_id)
+        base = requirement.base_quantity
+        increment = Decimal(1).scaleb(-(0 if item.countable else item.quantity_scale))
+        from decimal import ROUND_CEILING
+
+        assert requirement.required_quantity == (base / (1 - requirement.scrap_rate)).quantize(
+            increment, rounding=ROUND_CEILING)
+        requirement.required_quantity += increment
+        reservation.reserved_quantity += increment
+        session.flush()
+        validation = validate_production_execution(session, "execution-release-test", AS_OF)
+        assert "batch_material_requirement_mismatch" in {
+            violation["code"] for violation in validation["violations"]
+        }
+        session.rollback()
+
+    with Session(mrp_ready) as session:
+        cancelled = cancel_released_production_order(
+            session, "execution-release-test", order_reference, AS_OF,
+            "Test cancellation before production starts",
+        )
+        assert cancelled["status"] == "cancelled"
+        session.commit()
+        after_cancel = inventory_snapshot(session, "mrp-release-stock", AS_OF)
+        assert before_cancel["pools"] == after_cancel["pools"]
+        assert all(row["reserved_quantity"] == 0 for row in after_cancel["locations"])
+        validation = validate_production_execution(session, "execution-release-test", AS_OF)
+        assert validation["valid"], validation["violations"]
+        assert session.scalar(select(func.count()).select_from(JournalEntry)) == journal_count
+
+
+def test_execution_as_of_report_ignores_future_lifecycle_event(mrp_ready):
+    with Session(mrp_ready) as session:
+        create_inventory_run(
+            session, load_config().name, "execution-asof-source-stock",
+            date(2026, 1, 1), end_date=date(2026, 6, 30),
+        )
+    with Session(mrp_ready) as session:
+        create_inventory_run(
+            session, load_config().name, "execution-asof-base-stock",
+            date(2026, 1, 1), end_date=date(2026, 6, 30),
+        )
+    with Session(mrp_ready) as session:
+        create_inventory_run(
+            session, load_config().name, "execution-asof-alt-stock",
+            date(2026, 1, 1), end_date=date(2026, 6, 30),
+        )
+    with Session(mrp_ready) as session:
+        _plan(session, "execution-asof-source", "execution-asof-source-stock")
+        schedule_production(
+            session, "execution-asof-schedule", "execution-asof-source", AS_OF, HORIZON,
+        )
+        session.commit()
+        create_execution_run(
+            session, "execution-asof-base", "execution-asof-schedule",
+            inventory_run_key="execution-asof-base-stock",
+        )
+        generate_production_orders(session, "execution-asof-base")
+        create_execution_run(
+            session, "execution-asof-test", "execution-asof-schedule",
+            inventory_run_key="execution-asof-alt-stock",
+            release_policy="commercial_priority",
+        )
+        generate_production_orders(session, "execution-asof-test")
+        order = session.scalar(select(ProductionOrder).where(
+            ProductionOrder.execution_run_id == session.scalar(
+                select(ManufacturingExecutionRun.id).where(
+                    ManufacturingExecutionRun.name == "execution-asof-test"
+                )
+            )
+        ).order_by(ProductionOrder.reference))
+        assert order is not None
+        order_id = order.id
+        execution_run_id = order.execution_run_id
+        next_sequence = (session.scalar(select(func.max(ProductionOrderEvent.sequence)).where(
+            ProductionOrderEvent.production_order_id == order.id
+        )) or 0) + 1
+        session.add(ProductionOrderEvent(
+            execution_run_id=execution_run_id,
+            production_order_id=order_id,
+            event_date=AS_OF + timedelta(days=1),
+            sequence=next_sequence,
+            status="cancelled",
+            reason_code="future_test_event",
+            source="test_fixture",
+            detail_json="{}",
+            idempotency_key=f"execution-test-future-event:{order_id}",
+        ))
+        session.flush()
+        report = production_execution_report(session, "execution-asof-test", AS_OF)
+        reported_order = next(row for row in report["orders"] if row["reference"] == order.reference)
+        assert reported_order["status"] == "awaiting_release"
+        assert reported_order["event_count_as_of"] == 1
+        base_report = production_execution_report(session, "execution-asof-base", AS_OF)
+        assert len(base_report["orders"]) == len(report["orders"])
+        assert all(row["status"] == "awaiting_release" for row in base_report["orders"])
+        assert session.scalar(select(ManufacturingExecutionRun.inventory_run_id).where(
+            ManufacturingExecutionRun.name == "execution-asof-base"
+        )) != session.scalar(select(ManufacturingExecutionRun.inventory_run_id).where(
+            ManufacturingExecutionRun.name == "execution-asof-test"
+        ))
+        assert validate_production_execution(
+            session, "execution-asof-base", AS_OF,
+        )["valid"] is True
+        validation = validate_production_execution(session, "execution-asof-test", AS_OF)
+        assert "event_outside_execution_horizon" in {
+            row["code"] for row in validation["violations"]
+        }
+
+
+def test_matched_production_release_demo_is_run_isolated(mrp_ready):
+    with Session(mrp_ready) as session:
+        create_inventory_run(
+            session, load_config().name, "execution-demo-stock-a",
+            date(2026, 1, 1), end_date=date(2026, 6, 30),
+        )
+    with Session(mrp_ready) as session:
+        create_inventory_run(
+            session, load_config().name, "execution-demo-stock-b",
+            date(2026, 1, 1), end_date=date(2026, 6, 30),
+        )
+    with Session(mrp_ready) as session:
+        create_inventory_run(
+            session, load_config().name, "execution-demo-stock-c",
+            date(2026, 1, 1), end_date=date(2026, 6, 30),
+        )
+    schedules = {}
+    with Session(mrp_ready) as session:
+        for branch, inventory_key in (
+            ("A", "execution-demo-stock-a"),
+            ("B", "execution-demo-stock-b"),
+            ("C", "execution-demo-stock-c"),
+        ):
+            mrp_name = f"execution-demo-mrp-{branch}"
+            schedule_name = f"execution-demo-schedule-{branch}"
+            _plan(session, mrp_name, inventory_key)
+            schedule_production(
+                session, schedule_name, mrp_name, AS_OF, HORIZON,
+            )
+            schedules[branch] = schedule_name
+        session.commit()
+        journal_count = session.scalar(select(func.count()).select_from(JournalEntry))
+        session.commit()
+        result = run_production_release_demonstration(
+            session, schedules, AS_OF, "execution-demo",
+        )
+        assert result["valid"] is True
+        assert result["physical_inventory_mutated"] is False
+        assert result["production_executed"] is False
+        assert result["accounting_journals_posted"] is False
+        assert set(result["branches"]) == {"A", "B", "C"}
+        assert all(
+            branch["validation"]["valid"]
+            for branch in result["branches"].values()
+        )
+        assert session.scalar(select(func.count()).select_from(JournalEntry)) == journal_count

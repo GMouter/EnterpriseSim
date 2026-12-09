@@ -34,6 +34,15 @@ class MRPRun(Base):
     status: Mapped[str] = mapped_column(String(20), default="planned")
 
 
+class MRPCommitmentSnapshot(Base):
+    __tablename__ = "mrp_commitment_snapshots"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    mrp_run_id: Mapped[int] = mapped_column(ForeignKey("mrp_runs.id"), unique=True)
+    execution_run_id: Mapped[int] = mapped_column(ForeignKey("manufacturing_execution_runs.id"))
+    snapshot_json: Mapped[str] = mapped_column(Text)
+
+
 class MRPOrderLine(Base):
     __tablename__ = "mrp_order_lines"
     __table_args__ = (

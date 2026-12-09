@@ -78,6 +78,17 @@ from enterprisesim.scheduling.demo import (
     run_scheduling_completion_demonstration,
     run_scheduling_demonstration,
 )
+from enterprisesim.execution.config import load_execution_config
+from enterprisesim.execution.service import (
+    cancel_released_production_order,
+    create_execution_run,
+    export_production_execution,
+    generate_production_orders,
+    production_execution_report,
+    release_production_orders,
+    run_production_release_demonstration,
+    validate_production_execution,
+)
 from enterprisesim.commercial.pricing_config import PricingConfig, load_pricing_config
 from enterprisesim.commercial.pricing import run_pricing
 from enterprisesim.commercial.pricing_reports import report as pricing_report, export as export_pricing, sensitivity
@@ -456,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
     mrp_plan.add_argument("--credit-run", required=True)
     mrp_plan.add_argument("--inventory-run", required=True)
     mrp_plan.add_argument("--procurement-run")
+    mrp_plan.add_argument("--execution-run", help="Existing execution branch whose released commitments are carried forward")
     mrp_plan.add_argument("--as-of", type=date.fromisoformat, required=True)
     mrp_plan.add_argument("--horizon", type=date.fromisoformat, required=True)
     mrp_plan.add_argument("--mrp-config")
@@ -519,6 +531,46 @@ def main(argv: list[str] | None = None) -> int:
     schedule_completion_demo.add_argument("--horizon", type=date.fromisoformat, required=True)
     schedule_completion_demo.add_argument("--run-prefix", default="phase3c4-schedule-review")
     schedule_completion_demo.add_argument("--scheduling-config")
+    execution_config = sub.add_parser("validate-production-release-config")
+    execution_config.add_argument("--execution-config")
+    execution_run = sub.add_parser("create-production-execution-run")
+    execution_run.add_argument("--run", required=True)
+    execution_run.add_argument("--schedule-run", required=True)
+    execution_run.add_argument("--inventory-run")
+    execution_run.add_argument("--as-of", type=date.fromisoformat)
+    execution_run.add_argument("--horizon", type=date.fromisoformat)
+    execution_run.add_argument("--release-policy", choices=[
+        "earliest_planned_start", "earliest_customer_due_date", "commercial_priority",
+    ])
+    execution_run.add_argument("--release-window-days", type=int)
+    execution_run.add_argument("--execution-config")
+    for command_name in ("generate-production-orders", "production-order-report",
+                         "batch-material-requirements", "blocked-production-orders",
+                         "production-material-reservations", "validate-production-release"):
+        command_parser = sub.add_parser(command_name)
+        command_parser.add_argument("--run", required=True)
+        if command_name != "generate-production-orders":
+            command_parser.add_argument("--as-of", type=date.fromisoformat, required=True)
+    release_orders = sub.add_parser("release-production-orders")
+    release_orders.add_argument("--run", required=True)
+    release_orders.add_argument("--as-of", type=date.fromisoformat, required=True)
+    release_orders.add_argument("--order", action="append", default=[])
+    cancel_production_order = sub.add_parser("cancel-production-order")
+    cancel_production_order.add_argument("--run", required=True)
+    cancel_production_order.add_argument("--order", required=True)
+    cancel_production_order.add_argument("--as-of", type=date.fromisoformat, required=True)
+    cancel_production_order.add_argument("--reason", required=True)
+    execution_export = sub.add_parser("export-production-execution")
+    execution_export.add_argument("--run", required=True)
+    execution_export.add_argument("--as-of", type=date.fromisoformat, required=True)
+    execution_export.add_argument("--output-prefix", required=True)
+    execution_demo = sub.add_parser("run-production-release-demo")
+    execution_demo.add_argument("--schedule-a", required=True)
+    execution_demo.add_argument("--schedule-b", required=True)
+    execution_demo.add_argument("--schedule-c", required=True)
+    execution_demo.add_argument("--as-of", type=date.fromisoformat, required=True)
+    execution_demo.add_argument("--run-prefix", default="phase3c5a-execution")
+    execution_demo.add_argument("--execution-config")
     args = parser.parse_args(argv)
     try:
         if args.command == "init-db":
@@ -557,6 +609,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "validate-scheduling-config":
             config = load_scheduling_config(args.scheduling_config)
             print(f"Scheduling configuration valid: {config.version}")
+            return 0
+        if args.command == "validate-production-release-config":
+            config = load_execution_config(args.execution_config)
+            print(f"Production release configuration valid: {config.version}")
             return 0
         scheduling_commands = {
             "schedule-production", "production-schedule-report",
@@ -626,6 +682,84 @@ def main(argv: list[str] | None = None) -> int:
                     return 0
             finally:
                 engine.dispose()
+        execution_commands = {
+            "create-production-execution-run", "generate-production-orders",
+            "production-order-report", "batch-material-requirements",
+            "blocked-production-orders", "production-material-reservations",
+            "release-production-orders", "cancel-production-order",
+            "validate-production-release", "export-production-execution",
+            "run-production-release-demo",
+        }
+        if args.command in execution_commands:
+            engine = make_engine(args.database_url)
+            try:
+                with Session(engine) as session:
+                    if args.command == "create-production-execution-run":
+                        result = create_execution_run(
+                            session, args.run, args.schedule_run,
+                            inventory_run_key=args.inventory_run,
+                            as_of=args.as_of,
+                            horizon=args.horizon,
+                            config=load_execution_config(args.execution_config),
+                            release_policy=args.release_policy,
+                            release_window_days=args.release_window_days,
+                        )
+                    elif args.command == "generate-production-orders":
+                        result = generate_production_orders(session, args.run)
+                    elif args.command in {
+                        "production-order-report", "batch-material-requirements",
+                        "blocked-production-orders", "production-material-reservations",
+                    }:
+                        result = production_execution_report(session, args.run, args.as_of)
+                        if args.command == "batch-material-requirements":
+                            result = {
+                                "run": result["run"],
+                                "as_of": result["as_of"],
+                                "requirements": result["material_requirements"],
+                            }
+                        elif args.command == "blocked-production-orders":
+                            result = {
+                                "run": result["run"],
+                                "as_of": result["as_of"],
+                                "blocked_orders": result["blocked_orders"],
+                            }
+                        elif args.command == "production-material-reservations":
+                            result = {
+                                "run": result["run"],
+                                "as_of": result["as_of"],
+                                "reservations": result["reservation_links"],
+                            }
+                    elif args.command == "release-production-orders":
+                        result = release_production_orders(
+                            session, args.run, args.as_of,
+                            order_references=args.order or None,
+                        )
+                    elif args.command == "cancel-production-order":
+                        result = cancel_released_production_order(
+                            session, args.run, args.order, args.as_of, args.reason,
+                        )
+                    elif args.command == "validate-production-release":
+                        result = validate_production_execution(session, args.run, args.as_of)
+                    elif args.command == "export-production-execution":
+                        result = export_production_execution(
+                            session, args.run, args.as_of, args.output_prefix,
+                        )
+                    else:
+                        result = run_production_release_demonstration(
+                            session,
+                            {"A": args.schedule_a, "B": args.schedule_b, "C": args.schedule_c},
+                            args.as_of,
+                            args.run_prefix,
+                            load_execution_config(args.execution_config),
+                        )
+                    print(json.dumps(result, indent=2, default=str, allow_nan=False))
+                    if args.command == "validate-production-release" and not result["valid"]:
+                        return 1
+                    if args.command == "run-production-release-demo" and not result["valid"]:
+                        return 1
+                    return 0
+            finally:
+                engine.dispose()
         mrp_commands = {
             "plan-mrp", "mrp-report", "release-mrp-requisitions",
             "compare-mrp-runs", "export-mrp", "run-mrp-demo",
@@ -639,6 +773,7 @@ def main(argv: list[str] | None = None) -> int:
                             session, args.run, args.order_run, args.credit_run,
                             args.inventory_run, args.as_of, args.horizon,
                             procurement_run_name=args.procurement_run,
+                            execution_run_name=args.execution_run,
                             config=load_mrp_config(args.mrp_config),
                         )
                     elif args.command == "mrp-report":

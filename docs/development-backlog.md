@@ -161,28 +161,40 @@ The uncommitted Phase 3C.5A work adds executable production-order snapshots,
 recomputed batch BOM requirements, run-isolated physical inventory gates,
 atomic material reservation/release, release audits, and explicit
 released-unstarted cancellation. It does not execute operations or consume
-materials. **This phase is not yet a completed baseline:** the independent
-validator recomputes BOM requirements using the same helper as order
-generation, so it is not an independent calculation. Customer cancellation
-is checked against each batch's pegging separately rather than against the
-combined quantity across batches. In an isolated checkpoint probe, five
-batches pegged to a 47-unit order remained individually eligible after a
-37-unit cancellation, although only 10 units remained.
+materials. **This phase is not yet a completed baseline.** The 3C.5A-R work
+adds aggregate commercial commitment checks, separate material reconstruction
+and SQLite writer serialization. Focused tests cover a 47-unit order with a
+37-unit cancellation and two competing release sessions. PostgreSQL
+concurrency has not been tested.
 
-The matched release demonstration on a copy of the original scheduling
-database created 532 A orders, all material-blocked, then failed while
-processing B with `inventory events must be recorded in chronological order`.
-B already contained later-dated receipts through 16 May 2026, so a 31 March
-reservation could not be inserted into that history. B's 355 orders were
-generated, but its release transaction rolled back and C was
-not run. The existing A/B/C test uses three empty-stock branches and does not
-demonstrate the requested matched stock and procurement effects. An isolated
-sequential competition test released one of two orders, blocked the other for
-material shortage, and preserved physical inventory pools. A positive
-supplier-receipt-to-release example, corruption tests for independent release
-validation, and concurrent allocation verification remain outstanding. Resolve
-these controls and rerun the applicable release, accounting, migration, and
-regression checks before accepting the phase.
+A fresh isolated chronological probe used the same commercial population and
+synthetic 2026 stock profiles: A (0%) released 0 of 532 orders, B (35%)
+released 175 of 355, and C (70%) released 171 of 171. The remaining orders
+were material-blocked and each branch validated. Subsequently, B posted 94
+procurement receipts through 30 June 2026, with GBP 849,331.69 accepted and
+GBP 4,232.73 quarantined inventory value. Reassessing its original schedule
+released no further orders: 180 required replanning.
+
+The later MRP and schedule were constructed, but a new execution run using the
+same inventory branch failed the unique inventory-run constraint. A safe
+replanning transition retaining existing reservations and a positive
+receipt-to-release example remain unresolved. The probe did not establish
+rejected-stock exclusion or future-receipt isolation end-to-end. Additional
+independent-validation corruption cases also remain outstanding. Isolated
+two-session tests for both material and commercial-demand competition each
+released one of two orders, blocked the other, preserved physical inventory
+pools, and retried without additional reservations.
+
+The inventory-run uniqueness constraint currently ensures that one execution
+run owns a branch's production commitments. Removing it alone would let
+separate runs each count only their own released orders. A revision transition
+now has an opt-in planning snapshot that subtracts carried-forward released
+commitments before allocating finished stock. Revision lineage,
+dated supersession, shared locking, validation, and handling existing
+scheduled capacity must be designed and tested together; no replanning
+transition has yet been implemented. An initial execution-plan revision now
+records existing run lineage and is linked to its production orders; the
+inventory-run uniqueness constraint remains in place.
 
 ## Performance and test workflow
 

@@ -19,6 +19,8 @@ from enterprisesim.commercial.order_models import (
     SalesOrderLine,
 )
 from enterprisesim.commercial.orders import checked_order_run
+from enterprisesim.execution.commitments import production_commitments
+from enterprisesim.execution.models import ManufacturingExecutionRun
 from enterprisesim.inventory.models import InventoryItem, InventoryRun
 from enterprisesim.inventory.reports import inventory_snapshot
 from enterprisesim.manufacturing.active import resolve
@@ -33,6 +35,7 @@ from enterprisesim.manufacturing.models import (
 from enterprisesim.models import Company, Facility, Product, ProductDivision
 from enterprisesim.mrp.config import MRPConfig, config_fingerprint, load_mrp_config
 from enterprisesim.mrp.models import (
+    MRPCommitmentSnapshot,
     MRPOrderLine,
     MRPOperationPlan,
     MRPMaterialPlan,
@@ -371,6 +374,7 @@ def plan_mrp(
     horizon: date,
     *,
     procurement_run_name: str | None = None,
+    execution_run_name: str | None = None,
     config: MRPConfig | None = None,
 ) -> dict[str, object]:
     """Create an immutable planning snapshot without physical reservations or stock moves."""
@@ -380,6 +384,15 @@ def plan_mrp(
     if (horizon - as_of).days > config.maximum_horizon_days:
         raise ValueError("MRP horizon exceeds the configured maximum")
     with session.begin():
+        execution_run = None
+        if execution_run_name is not None:
+            if session.get_bind().dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            execution_run = session.scalar(select(ManufacturingExecutionRun).where(
+                ManufacturingExecutionRun.name == execution_run_name
+            ).with_for_update())
+            if execution_run is None:
+                raise ValueError(f"manufacturing execution run not found: {execution_run_name}")
         order_run = checked_order_run(session, order_run_name)
         credit_run = session.scalar(select(CreditRun).where(CreditRun.name == credit_run_name))
         if credit_run is None or credit_run.order_run_id != order_run.id:
@@ -402,6 +415,28 @@ def plan_mrp(
             inventory_run.end_date is not None and inventory_run.end_date < as_of
         ):
             raise ValueError("inventory snapshot does not contain the MRP as-of date")
+        if execution_run is not None and (
+            execution_run.inventory_run_id != inventory_run.id
+            or execution_run.company_id != company.id
+            or execution_run.sales_order_run_id != order_run.id
+            or execution_run.credit_run_id != credit_run.id
+            or execution_run.manufacturing_revision_id != revision.id
+        ):
+            raise ValueError("execution run must match the MRP inventory and commercial lineage")
+        commitment_snapshot = None
+        committed_by_line: dict[int, Decimal] = {}
+        if execution_run is not None:
+            line_ids = session.scalars(select(SalesOrderLine.id).join(
+                SalesOrder, SalesOrder.id == SalesOrderLine.order_id
+            ).where(SalesOrder.run_id == order_run.id).order_by(SalesOrderLine.id)).all()
+            if line_ids:
+                session.scalars(select(SalesOrderLine).where(SalesOrderLine.id.in_(line_ids))
+                                .order_by(SalesOrderLine.id).with_for_update()).all()
+            commitment_snapshot = production_commitments(session, execution_run.name, as_of)
+            committed_by_line = {
+                line["order_line_id"]: D(line["eligible_quantity"])
+                for line in commitment_snapshot["lines"]
+            }
         procurement_run = None
         if procurement_run_name is not None:
             procurement_run = session.scalar(select(ProcurementRun).where(
@@ -440,6 +475,8 @@ def plan_mrp(
             "config_hash": config_hash,
             "dates": [as_of, horizon],
         }
+        if commitment_snapshot is not None:
+            input_fact["production_commitments"] = commitment_snapshot
         input_hash = hashlib.sha256(_json(input_fact).encode("utf-8")).hexdigest()
         existing = session.scalar(select(MRPRun).where(MRPRun.name == name))
         if existing is not None:
@@ -467,6 +504,12 @@ def plan_mrp(
         )
         session.add(mrp_run)
         session.flush()
+        if commitment_snapshot is not None:
+            session.add(MRPCommitmentSnapshot(
+                mrp_run_id=mrp_run.id,
+                execution_run_id=execution_run.id,
+                snapshot_json=_json(commitment_snapshot),
+            ))
 
         product_data = {
             product.id: (product, profile, division)
@@ -548,7 +591,8 @@ def plan_mrp(
                     if profile.facility_id is not None and facility_id != profile.facility_id:
                         raise ValueError(f"order facility differs from manufacturing master for {profile.sku}")
                     available = stock_by_item_facility[(item.id, facility_id)]
-                    finished_quantity = min(row["outstanding"], available)
+                    uncommitted = max(ZERO, row["outstanding"] - committed_by_line.get(line.id, ZERO))
+                    finished_quantity = min(uncommitted, available)
                     stock_by_item_facility[(item.id, facility_id)] -= finished_quantity
                     unit_carrying_cost = inventory_unit_cost_by_item_facility.get(
                         (item.id, facility_id), ZERO
@@ -557,7 +601,7 @@ def plan_mrp(
                         inventory_carrying_value = _money(
                             unit_carrying_cost * finished_quantity
                         )
-                    uncovered = row["outstanding"] - finished_quantity
+                    uncovered = uncommitted - finished_quantity
                     if profile.product_type == "resale":
                         resale_requirements[(product.id, facility_id, _week(row["need_date"]))].append(
                             (row["outstanding"], finished_quantity)
@@ -793,7 +837,7 @@ def _summary_for_run(session: Session, run: MRPRun, replay: bool = False) -> dic
     ), ZERO)
     total_eligible = sum((int(value["count"]) for value in category.values()), 0)
     total_value = sum((D(value["value_gbp"]) for value in category.values()), ZERO)
-    return {
+    result = {
         "run": run.name,
         "as_of": run.as_of_date.isoformat(),
         "horizon": run.horizon_date.isoformat(),
@@ -850,6 +894,12 @@ def _summary_for_run(session: Session, run: MRPRun, replay: bool = False) -> dic
         "input_hash": run.input_hash,
         "idempotent_replay": replay,
     }
+    commitment_snapshot = session.scalar(select(MRPCommitmentSnapshot).where(
+        MRPCommitmentSnapshot.mrp_run_id == run.id
+    ))
+    if commitment_snapshot is not None:
+        result["production_commitments"] = json.loads(commitment_snapshot.snapshot_json)
+    return result
 
 
 def release_mrp_requisitions(

@@ -1,0 +1,170 @@
+# Production order release foundation
+
+Phase 3C.5A turns scheduled batches into run-scoped production orders and
+authorizes release only when the persisted schedule, dated commercial
+eligibility, and usable physical inventory all permit it. A release reserves
+materials atomically; it does not start or execute production.
+
+## Run and source lineage
+
+An execution run references one scheduling run, its MRP/order/credit sources,
+the company simulation and manufacturing revision, an inventory run, and the
+schedule's optional procurement run. Execution runs are isolated by their
+inventory-run identity. The selected inventory run must be non-opening, cover
+the schedule dates, and have the same dated stock/reservation snapshot as the
+schedule's MRP inventory at the execution as-of date. This permits a separate
+inventory branch for alternative execution policies without carrying one
+branch's reservations into another.
+
+The execution run freezes its release configuration and input fingerprint.
+Every new execution run creates an initial `execution_plan_revisions` record
+with revision number 1, the original MRP and schedule, effective date and
+execution input hash. Each generated production order links to that revision;
+its original schedule, pegging, events, operations and reservations remain
+unchanged. Existing runs and orders are backfilled during migration. Backfilled
+creation timestamps record migration time, not the original creation time.
+Revision records are immutable through the ORM. Subsequent revisions and
+their activation are not implemented.
+
+The order's revision foreign key is nullable at the database level so SQLite
+can add it without rebuilding a populated orders table referenced by other
+tables. Migration backfills every existing order; generation assigns it, and
+generation, release and validation reject or report missing or incorrect
+revision links. Direct database writes can still insert a null link.
+
+Orders are generated idempotently from scheduled batches only. Source demand,
+orders, credit decisions, schedules, procurement records, and accounting data
+are not mutated. A released order remains an authorization and reservation
+record, not evidence that production occurred.
+
+## Frozen production inputs and material quantities
+
+Each order retains its scheduled quantities, requested date, commercial
+pegging, effective BOM snapshot, and scheduled routing snapshot. The BOM is
+selected for the planned start date. For each BOM component:
+
+```text
+base requirement = scheduled planned-start quantity * BOM quantity per unit
+gross requirement = base requirement / (1 - BOM scrap rate)
+```
+
+The scheduled planned-start quantity already accounts for routing yield, so
+the BOM calculation does not apply route yield a second time. Countable items
+are rounded up to whole units; fractional items are rounded up to the
+inventory item's configured precision (or the configured default for
+non-stocked service quantities). Requirements retain their unit and are never
+summed across incompatible units. Unsupported service components and
+outsourced processing are identified separately and are not reserved from
+physical inventory.
+
+## Release controls
+
+The illustrative default configuration in
+[`src/enterprisesim/data/execution.json`](../src/enterprisesim/data/execution.json)
+uses earliest planned start and a 14-day release window. It permits allocation
+from material storage, component storage, and production staging. These are
+synthetic operating assumptions, not an approved factory policy.
+
+Release assessment is dated and deterministic. Orders are considered by the
+configured planned-start, due-date, or commercial-priority order, with
+production-order reference as the final tie-breaker. An order is held from
+release when:
+
+- its scheduled start is past (replanning is required; release is not
+  backdated), or it is outside the configured release window;
+- a pegged order is not credit-approved as of release, has been cancelled
+  beyond its outstanding quantity, or is subject to an effective customer
+  credit restriction; or
+- existing released commitments plus the proposed batch exceed a sales
+  order line's remaining quantity after dated cancellations; or
+- one or more BOM materials lack enough available physical stock at the
+  correct facility and a permitted non-quarantine location.
+
+Pending and held work does not reserve stock. Before release, the service
+plans every physical component allocation and then reserves all components
+and appends the release event in one database transaction. A shortage cannot
+leave partial reservations. Reservations do not change physical quantities,
+carrying value, or inventory movement history. Concurrent reservation requests
+use the inventory service's balance-row locking.
+
+Only a released, unstarted order can be explicitly cancelled. Cancellation
+appends a dated event and releases all unused linked reservations atomically.
+The lifecycle does not consume stock, record actual starts/completions, or
+create WIP or finished goods. Any future reservation-to-issue or
+reservation-to-receivables transition must preserve the existing event
+history and avoid double counting.
+
+## Tables and reporting
+
+Migration `f864417c67bd` adds:
+
+- `manufacturing_execution_runs`
+- `production_orders`, `production_order_pegging`, and
+  `production_order_operations`
+- `production_material_requirements` and
+  `production_material_reservations`
+- `production_order_events` and `production_release_audits`
+
+The validator recomputes effective BOM requirements, checks frozen routing
+and commercial pegging against the source schedule, verifies reservation
+scope and quantity against inventory reservation events, and verifies that
+release audits show no physical stock, carrying-value, or movement-history
+change. Reports are as-of-date projections and exclude future events.
+
+The report lists excess released commitments for review when later customer
+cancellations reduce outstanding demand. It does not automatically cancel an
+already authorized production order. Release decisions and reservations share
+one transaction. On SQLite, release and customer cancellation acquire a
+database-wide write lock at transaction start; concurrent writers may wait or
+receive a lock error and must retry the complete operation. PostgreSQL uses
+row locks for the execution run and commercial lines, but has not been
+integration-tested and no PostgreSQL concurrency guarantee is asserted.
+
+The validator separately reconstructs each material quantity from the effective
+BOM and frozen input, including scrap and the item's quantity precision, and
+checks routing yield and reservation coverage. Unit conversions are not
+implemented: differing BOM, material and inventory units are rejected rather
+than converted. Historical excess commitments are reported as validation
+violations requiring review.
+
+## CLI workflow
+
+These commands assume initialized company/manufacturing data and source
+MRP/schedule runs already exist:
+
+```powershell
+enterprisesim validate-production-release-config
+enterprisesim create-production-execution-run --run execution-A --schedule-run schedule-A
+enterprisesim generate-production-orders --run execution-A
+enterprisesim release-production-orders --run execution-A --as-of 2026-03-31
+enterprisesim production-order-report --run execution-A --as-of 2026-03-31
+enterprisesim batch-material-requirements --run execution-A --as-of 2026-03-31
+enterprisesim blocked-production-orders --run execution-A --as-of 2026-03-31
+enterprisesim production-material-reservations --run execution-A --as-of 2026-03-31
+enterprisesim validate-production-release --run execution-A --as-of 2026-03-31
+enterprisesim export-production-execution --run execution-A --as-of 2026-03-31 --output-prefix execution-A
+```
+
+To evaluate a different release policy, create a distinct, compatible
+inventory run with the same as-of stock and reservation snapshot, then pass
+its `--inventory-run` key and a distinct execution run name. The A/B/C
+demonstration requires three schedule branches and reports release/blocked
+counts, reservations, validation results, and the procurement timing
+limitation:
+
+```powershell
+enterprisesim run-production-release-demo --schedule-a schedule-A --schedule-b schedule-B --schedule-c schedule-C --as-of 2026-03-31
+```
+
+If later supplier receipts occur after the scheduled starts, process them only
+on their actual dates and replan; do not backdate the release. No demonstration
+output is revenue, production output, cost of goods sold, or an accounting
+entry.
+
+## Explicit exclusions
+
+This phase does not implement production execution, actual material
+consumption, yield/scrap realization, WIP costing, finished-goods creation,
+inventory movements from production, dispatch, invoicing, revenue recognition,
+accounting journals, or a frontend. The synthetic schedules and release
+thresholds are not validated manufacturing instructions.

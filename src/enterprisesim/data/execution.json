@@ -1,0 +1,17 @@
+{
+  "version": "production-release-synthetic-v1",
+  "release_policy": "earliest_planned_start",
+  "release_window_days": 14,
+  "countable_unit": "each",
+  "default_fractional_quantity_scale": 3,
+  "physical_location_types": [
+    "material_storage",
+    "component_storage",
+    "production_staging"
+  ],
+  "non_inventory_categories": [
+    "service",
+    "services",
+    "outsourced processing"
+  ]
+}

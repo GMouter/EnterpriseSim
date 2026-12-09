@@ -36,6 +36,59 @@ enterprisesim opening-balance-sheet
 python -m pytest
 ```
 
+Tests are classified with pytest markers. The default command above still runs
+the complete suite. Run categories independently when developing:
+
+```powershell
+python -m pytest -m unit
+python -m pytest -m integration
+python -m pytest -m scenario
+python -m pytest --durations=20
+```
+
+Database-backed tests use disposable per-test SQLite files copied from
+schema, opening-balance, or immutable scenario templates with SQLite's backup
+API. Expensive scenario inputs are generated once per module where safe, then
+copied before each test; no test shares writable database state. Tests that
+require distinct generated inputs still create those scenarios explicitly.
+
+For a reproducible targeted performance comparison, run the following in
+PowerShell before and after a change, using different report paths. Timings
+cover test execution only, not fixture setup. The plugin fingerprints the
+isolated test databases; it excludes only Alembic's version table. Set
+`PERF3_INSTRUMENT` to collect SQL counts, cursor time, flush counts and selected
+Python call counts. Instrumented timings are not comparable to uninstrumented
+timings.
+
+```powershell
+$env:PERF3_REPORT = "$env:TEMP\perf3-wall.json"
+Remove-Item Env:PERF3_INSTRUMENT -ErrorAction SilentlyContinue
+python -m pytest -q -p benchmarks.perf3_profile `
+  tests\test_pricing.py::test_run_reproducibility_isolation_and_ledger `
+  tests\test_commercial_events.py::test_insolvency_restricts_credit_and_comparison_preserves_ledgers `
+  tests\test_mrp.py::test_execution_run_generation_and_empty_stock_release_are_idempotent
+$env:PERF3_REPORT = "$env:TEMP\perf3-instrumented.json"
+$env:PERF3_INSTRUMENT = "1"
+python -m pytest -q -p benchmarks.perf3_profile `
+  tests\test_pricing.py::test_run_reproducibility_isolation_and_ledger `
+  tests\test_commercial_events.py::test_insolvency_restricts_credit_and_comparison_preserves_ledgers `
+  tests\test_mrp.py::test_execution_run_generation_and_empty_stock_release_are_idempotent
+Remove-Item Env:PERF3_INSTRUMENT, Env:PERF3_REPORT
+```
+
+To retain isolated scenario databases for comparing derived reports, set
+`PERF3_SAVE_DIR` to an existing temporary directory before the test run. For
+example, the MRP copy can be fingerprinted with:
+
+```powershell
+python benchmarks\perf3_reports.py `
+  "$env:TEMP\test_execution_run_generation_and_empty_stock_release_are_idempotent.db" `
+  mrp "$env:TEMP\perf3-mrp-reports.json"
+```
+
+The script also accepts `events` for the event-comparison database. These
+copies and JSON reports are temporary and should not be committed.
+
 The default database is `enterprisesim.db` in the current directory. The first
 command upgrades it to the latest Alembic revision. Seed is repeatable and
 rejects conflicting existing data rather than replacing it. The CLI must be
@@ -177,6 +230,14 @@ workload and outsourced lead-time ranges. Material readiness remains an MRP
 aggregate indicator, not batch-level proof of physical material availability.
 For the matched A/B/C, sequencing-policy, capacity-sensitivity and later
 procurement demonstration, see [scheduling](docs/scheduling.md).
+
+The [production-order release foundation](docs/production-execution.md)
+creates execution-run orders from scheduled batches, freezes batch BOM/routing
+inputs, and requires date-eligible commercial approval plus available physical
+materials before atomically reserving stock. Release does not execute
+production, consume inventory, or post journals. Separate execution runs use
+separate compatible inventory branches; expired schedule dates require
+replanning rather than backdated release.
 
 After initializing and seeding the company, manufacturing and inventory
 masters, then create a 2026 economic run and the matched Q1 policy comparison.

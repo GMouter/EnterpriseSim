@@ -30,6 +30,25 @@ production planning. Resale shortages are reported but not requisitioned because
 the current purchasing requisition boundary requires physical material items.
 Service products do not create stock requirements.
 
+When explicitly given `--execution-run`, MRP also snapshots released production
+pegging from that execution branch as of the planning date. The execution run
+must use the same inventory, sales-order, credit and manufacturing lineage.
+The read-only `production_commitments` interface includes dated production
+cancellations and customer cancellations, including fully cancelled lines.
+MRP subtracts the eligible part of released production before allocating
+finished goods; released quantities above outstanding demand are reported
+separately for review, not cancelled or resized. The snapshot is retained in
+`mrp_commitment_snapshots`, included in the input fingerprint and returned by
+MRP reports. Omitting the option preserves the original planning behavior.
+Inventory availability already excludes active reservations; committed
+production's reserved materials are not deducted a second time.
+
+This is a planning input, not a production revision transition. A new
+execution run still cannot share the same inventory branch. Existing released
+orders also occupy capacity, which this MRP input does not reserve in a new
+schedule. On SQLite, the opt-in planning transaction serializes writers.
+PostgreSQL concurrency has not been integration-tested.
+
 Manufactured requirements use effective BOMs and active routing yields. Start
 quantities round up to each product's configured manufacturing batch size.
 Material gross requirements include BOM scrap using `gross = starts * BOM
@@ -103,6 +122,9 @@ enterprisesim plan-mrp --run mrp-q1 --order-run phase3b6-demo-orders-base --cred
 enterprisesim mrp-report --run mrp-q1
 enterprisesim export-mrp --run mrp-q1 --output-prefix mrp-q1
 ```
+
+For an existing execution branch, add `--execution-run execution-A` to
+`plan-mrp` and use the exact inventory, order and credit runs of that branch.
 
 For matched synthetic stock and procurement scenarios, the Phase 3B.6 reference
 database must also contain `phase3b6-demo-economics`:
