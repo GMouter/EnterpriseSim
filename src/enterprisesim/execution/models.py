@@ -75,6 +75,23 @@ class ExecutionPlanRevision(Base):
     creation_source: Mapped[str] = mapped_column(String(30))
 
 
+class ExecutionPlanRevisionEvent(Base):
+    __tablename__ = "execution_plan_revision_events"
+    __table_args__ = (
+        UniqueConstraint("execution_run_id", "sequence", name="uq_execution_revision_event_sequence"),
+        CheckConstraint("sequence > 0", name="ck_execution_revision_event_sequence"),
+        CheckConstraint("status IN ('active','superseded')", name="ck_execution_revision_event_status"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    execution_run_id: Mapped[int] = mapped_column(ForeignKey("manufacturing_execution_runs.id"))
+    plan_revision_id: Mapped[int] = mapped_column(ForeignKey("execution_plan_revisions.id"))
+    event_date: Mapped[date] = mapped_column(Date)
+    sequence: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(20))
+    reason_code: Mapped[str] = mapped_column(String(100))
+
+
 class ProductionOrder(Base):
     __tablename__ = "production_orders"
     __table_args__ = (
@@ -257,9 +274,11 @@ class ProductionReleaseAudit(Base):
 
 @event.listens_for(ProductionOrderEvent, "before_update")
 @event.listens_for(ProductionOrderEvent, "before_delete")
+@event.listens_for(ExecutionPlanRevisionEvent, "before_update")
+@event.listens_for(ExecutionPlanRevisionEvent, "before_delete")
 @event.listens_for(ProductionReleaseAudit, "before_update")
 @event.listens_for(ProductionReleaseAudit, "before_delete")
 @event.listens_for(ExecutionPlanRevision, "before_update")
 @event.listens_for(ExecutionPlanRevision, "before_delete")
 def prevent_execution_history_mutation(mapper, connection, target):
-    raise ValueError("production release history is immutable")
+    raise ValueError("production execution history is immutable")

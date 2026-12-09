@@ -116,7 +116,10 @@ retain source schedule/MRP/commercial/credit/manufacturing/procurement lineage,
 an isolated inventory-run link, effective configuration and input fingerprints.
 `execution_plan_revisions` records revision 1 for each run, its source MRP and
 schedule, effective date and input hash; generated production orders link to
-that revision. Subsequent revision activation is not yet implemented.
+their source revision. `execution_plan_revision_events` stores immutable,
+dated activation and supersession state. Later revisions require a fresh
+execution-specific MRP commitment snapshot and remain unable to authorize
+releases until machine and labour capacity continuity is implemented.
 Production orders are generated only for scheduled batches and freeze their
 effective BOM, routing, and customer-order pegging. Dated events preserve
 release blocks, release, and explicit cancellation. Physical reservation

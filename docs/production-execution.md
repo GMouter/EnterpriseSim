@@ -23,8 +23,8 @@ execution input hash. Each generated production order links to that revision;
 its original schedule, pegging, events, operations and reservations remain
 unchanged. Existing runs and orders are backfilled during migration. Backfilled
 creation timestamps record migration time, not the original creation time.
-Revision records are immutable through the ORM. Subsequent revisions and
-their activation are not implemented.
+Revision records and their dated activation/supersession events are immutable
+through the ORM. Migration backfills the initial revision as active.
 
 The order's revision foreign key is nullable at the database level so SQLite
 can add it without rebuilding a populated orders table referenced by other
@@ -32,10 +32,45 @@ tables. Migration backfills every existing order; generation assigns it, and
 generation, release and validation reject or report missing or incorrect
 revision links. Direct database writes can still insert a null link.
 
-Orders are generated idempotently from scheduled batches only. Source demand,
-orders, credit decisions, schedules, procurement records, and accounting data
-are not mutated. A released order remains an authorization and reservation
-record, not evidence that production occurred.
+Orders are generated idempotently from the active revision's scheduled batches
+only. Source demand, orders, credit decisions, schedules, procurement records,
+and accounting data are not mutated. A released order remains an authorization
+and reservation record, not evidence that production occurred.
+
+## Dated replanning revisions (Phase 3C.5A-R, Part 1)
+
+`create-production-plan-revision` atomically adds and activates the next
+revision in the same execution run. Its MRP run and schedule must use the same
+execution inventory branch, company, sales-order and credit runs, manufacturing
+revision, and matching effective/as-of dates and planning horizon. The MRP run
+must carry a commitment snapshot for this execution run. Activation compares
+that dated snapshot with persisted released commitments; stale snapshots are
+rejected. Effective dates must advance the revision chain and cannot precede
+already-recorded order events.
+
+Activation appends a supersession event for the prior revision and an active
+event for the new revision in one transaction. It also appends a dated
+`plan_revision_superseded` resource block to each unreleased, uncancelled order
+from the prior revision. Previously released orders, their reservations,
+commercial pegging, and all prior events remain unchanged. The inventory-run
+uniqueness constraint remains in force.
+
+**Capacity continuity is not implemented.** A later revision is planning-only:
+its generated orders start resource-blocked with
+`capacity_continuity_not_implemented`, and release refuses all revision 2+
+orders. Superseded unreleased orders cannot be released. Reports expose the
+active revision and revision states as of the requested date. Release and
+cancellation dates cannot be backdated across the latest activated revision;
+cancellations for a later revision must occur after its effective date.
+SQLite uses `BEGIN IMMEDIATE`; PostgreSQL locks the execution-run row so
+revision activation, release, cancellation, generation, and MRP commitment
+snapshotting serialize on the same run. PostgreSQL concurrency has not been
+integration-tested.
+
+Part 2 must reconcile carried-forward machine and labour commitments against
+the revised schedule, including scheduled capacity already consumed or
+reserved. Until that work is implemented and validated, no later plan can
+authorize additional releases or be represented as operationally feasible.
 
 ## Frozen production inputs and material quantities
 
@@ -138,6 +173,12 @@ enterprisesim create-production-execution-run --run execution-A --schedule-run s
 enterprisesim generate-production-orders --run execution-A
 enterprisesim release-production-orders --run execution-A --as-of 2026-03-31
 enterprisesim production-order-report --run execution-A --as-of 2026-03-31
+enterprisesim plan-mrp --run mrp-B --order-run orders-A --credit-run credit-A --inventory-run inventory-A --execution-run execution-A --as-of 2026-04-01 --horizon 2026-04-30
+enterprisesim schedule-production --run schedule-B --mrp-run mrp-B --as-of 2026-04-01 --horizon 2026-04-30
+enterprisesim create-production-plan-revision --run execution-A --mrp-run mrp-B --schedule-run schedule-B --effective-date 2026-04-01
+enterprisesim generate-production-orders --run execution-A
+enterprisesim production-plan-revision-report --run execution-A --as-of 2026-04-01
+enterprisesim validate-production-release --run execution-A --as-of 2026-04-01
 enterprisesim batch-material-requirements --run execution-A --as-of 2026-03-31
 enterprisesim blocked-production-orders --run execution-A --as-of 2026-03-31
 enterprisesim production-material-reservations --run execution-A --as-of 2026-03-31

@@ -81,6 +81,7 @@ from enterprisesim.scheduling.demo import (
 from enterprisesim.execution.config import load_execution_config
 from enterprisesim.execution.service import (
     cancel_released_production_order,
+    create_execution_plan_revision,
     create_execution_run,
     export_production_execution,
     generate_production_orders,
@@ -544,9 +545,15 @@ def main(argv: list[str] | None = None) -> int:
     ])
     execution_run.add_argument("--release-window-days", type=int)
     execution_run.add_argument("--execution-config")
+    execution_revision = sub.add_parser("create-production-plan-revision")
+    execution_revision.add_argument("--run", required=True)
+    execution_revision.add_argument("--mrp-run", required=True)
+    execution_revision.add_argument("--schedule-run", required=True)
+    execution_revision.add_argument("--effective-date", type=date.fromisoformat, required=True)
     for command_name in ("generate-production-orders", "production-order-report",
                          "batch-material-requirements", "blocked-production-orders",
-                         "production-material-reservations", "validate-production-release"):
+                         "production-material-reservations", "validate-production-release",
+                         "production-plan-revision-report"):
         command_parser = sub.add_parser(command_name)
         command_parser.add_argument("--run", required=True)
         if command_name != "generate-production-orders":
@@ -683,9 +690,11 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 engine.dispose()
         execution_commands = {
-            "create-production-execution-run", "generate-production-orders",
+            "create-production-execution-run", "create-production-plan-revision",
+            "generate-production-orders",
             "production-order-report", "batch-material-requirements",
             "blocked-production-orders", "production-material-reservations",
+            "production-plan-revision-report",
             "release-production-orders", "cancel-production-order",
             "validate-production-release", "export-production-execution",
             "run-production-release-demo",
@@ -704,14 +713,27 @@ def main(argv: list[str] | None = None) -> int:
                             release_policy=args.release_policy,
                             release_window_days=args.release_window_days,
                         )
+                    elif args.command == "create-production-plan-revision":
+                        result = create_execution_plan_revision(
+                            session, args.run, args.mrp_run, args.schedule_run, args.effective_date,
+                        )
                     elif args.command == "generate-production-orders":
                         result = generate_production_orders(session, args.run)
                     elif args.command in {
                         "production-order-report", "batch-material-requirements",
                         "blocked-production-orders", "production-material-reservations",
+                        "production-plan-revision-report",
                     }:
                         result = production_execution_report(session, args.run, args.as_of)
-                        if args.command == "batch-material-requirements":
+                        if args.command == "production-plan-revision-report":
+                            result = {
+                                "run": result["run"],
+                                "as_of": result["as_of"],
+                                "active_revision_number": result["active_revision_number"],
+                                "plan_revisions": result["plan_revisions"],
+                                "plan_revision_events": result["plan_revision_events"],
+                            }
+                        elif args.command == "batch-material-requirements":
                             result = {
                                 "run": result["run"],
                                 "as_of": result["as_of"],

@@ -1,7 +1,7 @@
 # Development backlog and known limitations
 
 This document records known limitations and deferred work through the
-Phase 3C.5A production-release checkpoint.
+Phase 3C.5A-R Part 1 replanning checkpoint.
 It is a planning aid, not a commitment to implement every item in the listed
 order.
 
@@ -13,8 +13,8 @@ orders, order backlog, run-scoped credit decisions against synthetic exposure
 snapshots, dated run-scoped commercial events/customer-state projections, and
 a synthetic 2021 inventory opening subledger, run-scoped supplier procurement
 with isolated physical-receipt services, dated run-scoped MRP planning,
-finite-capacity schedules, and, in the uncommitted Phase 3C.5A work, isolated
-production orders with material-gated release reservations. It does not
+finite-capacity schedules, and isolated production orders with material-gated
+release reservations and dated planning revisions. It does not
 execute production, fulfil or dispatch orders, create supplier/customer
 invoices, recognize revenue, or post operational accounting.
 
@@ -157,15 +157,14 @@ and review of synthetic capacity assumptions before schedules can inform
 production release. The validator reports these material-allocation limits as
 unsupported rather than claiming physical feasibility.
 
-The uncommitted Phase 3C.5A work adds executable production-order snapshots,
-recomputed batch BOM requirements, run-isolated physical inventory gates,
-atomic material reservation/release, release audits, and explicit
-released-unstarted cancellation. It does not execute operations or consume
-materials. **This phase is not yet a completed baseline.** The 3C.5A-R work
-adds aggregate commercial commitment checks, separate material reconstruction
-and SQLite writer serialization. Focused tests cover a 47-unit order with a
-37-unit cancellation and two competing release sessions. PostgreSQL
-concurrency has not been tested.
+Phase 3C.5A adds executable production-order snapshots, recomputed batch BOM
+requirements, run-isolated physical inventory gates, atomic material
+reservation/release, release audits, and explicit released-unstarted
+cancellation. It does not execute operations or consume materials. The 3C.5A-R
+release controls add aggregate commercial commitment checks, separate material
+reconstruction and SQLite writer serialization. Focused tests cover a 47-unit
+order with a 37-unit cancellation and two competing release sessions.
+PostgreSQL concurrency has not been tested.
 
 A fresh isolated chronological probe used the same commercial population and
 synthetic 2026 stock profiles: A (0%) released 0 of 532 orders, B (35%)
@@ -175,26 +174,38 @@ procurement receipts through 30 June 2026, with GBP 849,331.69 accepted and
 GBP 4,232.73 quarantined inventory value. Reassessing its original schedule
 released no further orders: 180 required replanning.
 
-The later MRP and schedule were constructed, but a new execution run using the
-same inventory branch failed the unique inventory-run constraint. A safe
-replanning transition retaining existing reservations and a positive
-receipt-to-release example remain unresolved. The probe did not establish
-rejected-stock exclusion or future-receipt isolation end-to-end. Additional
-independent-validation corruption cases also remain outstanding. Isolated
-two-session tests for both material and commercial-demand competition each
-released one of two orders, blocked the other, preserved physical inventory
-pools, and retried without additional reservations.
+The inventory-run uniqueness constraint remains in place. Phase 3C.5A-R Part 1
+implements successive dated revisions within one execution run, atomic
+activation/supersession, immutable revision events, idempotent per-revision
+generation, fresh MRP commitment snapshot checks, preserved released-order
+history/reservations/pegging, predecessor release blocking, and historical
+revision reporting. SQLite transaction locking coordinates revision
+activation with generation, MRP planning, release and cancellation. Focused
+tests cover a concurrent activation/cancellation race and verify that journals
+and opening-inventory movements/snapshots remain unchanged. PostgreSQL locking
+has not been integration-tested.
 
-The inventory-run uniqueness constraint currently ensures that one execution
-run owns a branch's production commitments. Removing it alone would let
-separate runs each count only their own released orders. A revision transition
-now has an opt-in planning snapshot that subtracts carried-forward released
-commitments before allocating finished stock. Revision lineage,
-dated supersession, shared locking, validation, and handling existing
-scheduled capacity must be designed and tested together; no replanning
-transition has yet been implemented. An initial execution-plan revision now
-records existing run lineage and is linked to its production orders; the
-inventory-run uniqueness constraint remains in place.
+Capacity continuity is intentionally fail-closed: generated orders for
+revision 2 and later are resource-blocked and cannot be released. A valid
+revised schedule is not evidence that machine or labour capacity is available.
+The probe did not establish rejected-stock exclusion or future-receipt
+isolation end-to-end. Additional independent-validation corruption cases also
+remain outstanding. Isolated two-session tests for both material and
+commercial-demand competition each released one of two orders, blocked the
+other, preserved physical inventory pools, and retried without additional
+reservations.
+
+The inventory-run uniqueness constraint ensures that one execution run owns
+its branch's production commitments. Removing it alone would let separate runs
+each count only their own released orders. Later MRP plans can carry forward
+released commitments using the existing commitment snapshot. Part 1 now
+provides same-run revision lineage, dated activation and supersession,
+transactional locking, snapshot freshness checks, validation, and
+as-of reporting. Part 2 remains outstanding: reconcile already released
+machine and labour commitments, plus scheduled capacity, into subsequent
+revision capacity before authorizing any additional releases. Until Part 2 is
+implemented and validated, all later-revision orders remain blocked and
+revised schedules must not be presented as operationally feasible.
 
 ## Performance and test workflow
 

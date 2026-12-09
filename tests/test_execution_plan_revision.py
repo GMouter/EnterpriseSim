@@ -1,4 +1,8 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from decimal import Decimal
+from threading import Barrier
 
 import pytest
 from alembic import command
@@ -8,23 +12,99 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from enterprisesim.execution.models import (
-    ExecutionPlanRevision, ManufacturingExecutionRun, ProductionMaterialRequirement,
-    ProductionMaterialReservation, ProductionOrder,
+    ExecutionPlanRevision, ExecutionPlanRevisionEvent, ManufacturingExecutionRun,
+    ProductionMaterialRequirement, ProductionMaterialReservation, ProductionOrder,
+    ProductionOrderEvent, ProductionOrderPegging,
 )
 from enterprisesim.execution.service import (
-    create_execution_run, generate_production_orders, release_production_orders,
+    cancel_released_production_order, create_execution_plan_revision, create_execution_run,
+    generate_production_orders, production_execution_report, release_production_orders,
     validate_production_execution,
 )
-from enterprisesim.inventory.models import InventoryItem, InventoryLocation, InventoryWarehouse
-from enterprisesim.inventory.service import receive_inventory
+from enterprisesim.cli import main
+from enterprisesim.inventory.models import (
+    InventoryItem, InventoryLocation, InventoryRun, InventoryWarehouse,
+)
+from enterprisesim.inventory.reports import inventory_snapshot
+from enterprisesim.inventory.service import OPENING_RUN_KEY, receive_inventory
+from enterprisesim.mrp.models import MRPCommitmentSnapshot
+from enterprisesim.mrp.service import plan_mrp
 from enterprisesim.scheduling.service import schedule_production
 from test_mrp import AS_OF, HORIZON, _plan, mrp_ready, mrp_reference
+
+
+REVISION_HORIZON = date(2026, 4, 30)
+REVISION_EFFECTIVE = date(2026, 4, 1)
 
 
 def _migration(connection, direction, revision):
     config = Config("alembic.ini")
     config.attributes["connection"] = connection
     getattr(command, direction)(config, revision)
+
+
+def _create_execution_with_horizon(session, run_name):
+    plan_mrp(
+        session, f"{run_name}-mrp-1", "mrp-orders", "mrp-credit", "mrp-release-stock",
+        AS_OF, REVISION_HORIZON,
+    )
+    schedule_production(
+        session, f"{run_name}-schedule-1", f"{run_name}-mrp-1", AS_OF, REVISION_HORIZON,
+    )
+    create_execution_run(
+        session, run_name, f"{run_name}-schedule-1", release_window_days=90,
+    )
+    generated = generate_production_orders(session, run_name)
+    assert generated["production_orders_created"] > 0
+
+
+def _fund_and_release_order(engine, run_name):
+    with Session(engine) as session:
+        run = session.scalar(select(ManufacturingExecutionRun).where(
+            ManufacturingExecutionRun.name == run_name,
+        ))
+        orders = session.scalars(select(ProductionOrder).where(
+            ProductionOrder.execution_run_id == run.id,
+        ).order_by(ProductionOrder.planned_start_at, ProductionOrder.reference)).all()
+        selected = None
+        requirements = []
+        for order in orders:
+            candidate = session.scalars(select(ProductionMaterialRequirement).where(
+                ProductionMaterialRequirement.production_order_id == order.id,
+                ProductionMaterialRequirement.requirement_type.in_(
+                    ["raw_material", "purchased_component"],
+                ),
+            )).all()
+            if candidate:
+                selected, requirements = order, candidate
+                break
+        assert selected is not None
+        receipts = []
+        for requirement in requirements:
+            item = session.get(InventoryItem, requirement.inventory_item_id)
+            location = session.scalar(select(InventoryLocation).join(InventoryWarehouse).where(
+                InventoryWarehouse.facility_id == requirement.facility_id,
+                InventoryLocation.location_type.in_(
+                    ["material_storage", "component_storage", "production_staging"],
+                ),
+            ).order_by(InventoryWarehouse.code, InventoryLocation.code))
+            assert item is not None and location is not None
+            receipts.append((
+                item.item_code, requirement.facility_id, location.code,
+                requirement.required_quantity,
+            ))
+        reference = selected.reference
+    for index, (item_code, facility_id, location_code, quantity) in enumerate(receipts):
+        with Session(engine) as session:
+            receive_inventory(
+                session, "mrp-release-stock", item_code, facility_id, location_code,
+                quantity, Decimal("1"), AS_OF, f"{run_name}-stock-{index}", "test",
+            )
+    with Session(engine) as session:
+        result = release_production_orders(session, run_name, AS_OF, order_references=[reference])
+        assert result["orders_released"] == 1
+        session.commit()
+    return reference
 
 
 def test_initial_revision_and_populated_migration_preserve_orders_and_reservations(mrp_ready):
@@ -95,6 +175,7 @@ def test_initial_revision_and_populated_migration_preserve_orders_and_reservatio
                 "production_order_pegging", "production_order_operations",
                 "production_order_events", "production_material_reservations",
                 "inventory_reservations", "inventory_reservation_events",
+                "execution_plan_revision_events",
             )
         }
         order_columns = [column["name"] for column in inspect(connection).get_columns("production_orders")
@@ -145,3 +226,258 @@ def test_initial_revision_and_populated_migration_preserve_orders_and_reservatio
             release_production_orders(session, "revision-execution", AS_OF, order_references=[order_reference])
         with pytest.raises(ValueError, match="plan revision"):
             generate_production_orders(session, "revision-execution")
+
+
+def _plan_revision_source(session, run_name, effective_date):
+    plan_mrp(
+        session, f"{run_name}-mrp-2", "mrp-orders", "mrp-credit", "mrp-release-stock",
+        effective_date, REVISION_HORIZON, execution_run_name=run_name,
+    )
+    schedule_production(
+        session, f"{run_name}-schedule-2", f"{run_name}-mrp-2",
+        effective_date, REVISION_HORIZON,
+    )
+
+
+def test_dated_revision_preserves_release_history_and_blocks_new_releases(mrp_ready, capsys):
+    with Session(mrp_ready) as session:
+        _create_execution_with_horizon(session, "dated-revision-execution")
+    released_reference = _fund_and_release_order(mrp_ready, "dated-revision-execution")
+
+    with Session(mrp_ready) as session:
+        run = session.scalar(select(ManufacturingExecutionRun).where(
+            ManufacturingExecutionRun.name == "dated-revision-execution",
+        ))
+        run_id = run.id
+        released_order = session.scalar(select(ProductionOrder).where(
+            ProductionOrder.execution_run_id == run_id,
+            ProductionOrder.reference == released_reference,
+        ))
+        history_before = [
+            (row.id, row.event_date, row.sequence, row.status, row.reason_code,
+             row.source, row.detail_json, row.idempotency_key)
+            for row in session.scalars(select(ProductionOrderEvent).where(
+                ProductionOrderEvent.production_order_id == released_order.id,
+            ).order_by(ProductionOrderEvent.sequence)).all()
+        ]
+        pegging_before = [
+            (row.id, row.order_id, row.order_line_id, row.allocated_good_quantity)
+            for row in session.scalars(select(ProductionOrderPegging).where(
+                ProductionOrderPegging.production_order_id == released_order.id,
+            ).order_by(ProductionOrderPegging.order_line_id)).all()
+        ]
+        reservations_before = [
+            (row.id, row.requirement_id, row.inventory_reservation_id, row.reserved_quantity,
+             row.reservation_date, row.reservation_key)
+            for row in session.scalars(select(ProductionMaterialReservation).where(
+                ProductionMaterialReservation.production_order_id == released_order.id,
+            ).order_by(ProductionMaterialReservation.id)).all()
+        ]
+        connection = session.connection()
+        journal_entries_before = connection.execute(
+            text("SELECT * FROM journal_entries ORDER BY id"),
+        ).all()
+        journal_lines_before = connection.execute(
+            text("SELECT * FROM journal_lines ORDER BY id"),
+        ).all()
+        opening_run_id = session.scalar(select(InventoryRun.id).where(
+            InventoryRun.run_key == OPENING_RUN_KEY,
+        ))
+        opening_movements_before = connection.execute(
+            text("SELECT * FROM inventory_movements WHERE run_id = :run_id ORDER BY id"),
+            {"run_id": opening_run_id},
+        ).all()
+        opening_snapshot_before = inventory_snapshot(
+            session, OPENING_RUN_KEY, date(2021, 1, 1),
+        )
+        session.commit()
+        _plan_revision_source(session, "dated-revision-execution", REVISION_EFFECTIVE)
+        snapshots = session.scalars(select(MRPCommitmentSnapshot)).all()
+        assert len(snapshots) == 1
+        assert snapshots[0].execution_run_id == run.id
+        session.commit()
+
+    database_url = mrp_ready.url.render_as_string(hide_password=False)
+    assert main([
+        "--database-url", database_url, "create-production-plan-revision",
+        "--run", "dated-revision-execution",
+        "--mrp-run", "dated-revision-execution-mrp-2",
+        "--schedule-run", "dated-revision-execution-schedule-2",
+        "--effective-date", REVISION_EFFECTIVE.isoformat(),
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["revision_number"] == 2
+    with Session(mrp_ready) as session:
+        run = session.scalar(select(ManufacturingExecutionRun).where(
+            ManufacturingExecutionRun.name == "dated-revision-execution",
+        ))
+        result["revision_id"] = session.scalar(select(ExecutionPlanRevision.id).where(
+            ExecutionPlanRevision.execution_run_id == run.id,
+            ExecutionPlanRevision.revision_number == 2,
+        ))
+        assert result["revision_number"] == 2
+        assert result["superseded_unreleased_orders"] > 0
+        assert result["additional_releases_authorized"] is False
+        assert result["capacity_continuity"] == "not_implemented"
+        session.commit()
+        generated = generate_production_orders(session, "dated-revision-execution")
+        assert generated["revision_number"] == 2
+        assert generated["production_orders_created"] > 0
+        assert generate_production_orders(
+            session, "dated-revision-execution",
+        )["idempotent_replay"]
+        report_before = production_execution_report(
+            session, "dated-revision-execution", AS_OF,
+        )
+        report_after = production_execution_report(
+            session, "dated-revision-execution", REVISION_EFFECTIVE,
+        )
+        assert report_before["active_revision_number"] == 1
+        assert report_before["plan_revisions"][0]["status_as_of"] == "active"
+        assert report_after["active_revision_number"] == 2
+        assert report_after["plan_revisions"][0]["status_as_of"] == "superseded"
+        assert report_after["plan_revisions"][1]["status_as_of"] == "active"
+        session.commit()
+        assert main([
+            "--database-url", database_url, "production-plan-revision-report",
+            "--run", "dated-revision-execution",
+            "--as-of", REVISION_EFFECTIVE.isoformat(),
+        ]) == 0
+        cli_report = json.loads(capsys.readouterr().out)
+        assert cli_report["active_revision_number"] == 2
+        session.rollback()
+        new_order = session.scalar(select(ProductionOrder).where(
+            ProductionOrder.execution_run_id == run_id,
+            ProductionOrder.plan_revision_id == result["revision_id"],
+        ).order_by(ProductionOrder.reference))
+        assert new_order is not None
+        new_reference = new_order.reference
+        session.commit()
+        release_result = release_production_orders(
+            session, "dated-revision-execution", REVISION_EFFECTIVE,
+            order_references=[new_reference],
+        )
+        assert release_result["orders_released"] == 0
+        assert release_result["blocked_counts"] == {"resource_blocked": 1}
+        assert validate_production_execution(
+            session, "dated-revision-execution", REVISION_EFFECTIVE,
+        )["valid"]
+        session.commit()
+
+    with Session(mrp_ready) as session:
+        run = session.scalar(select(ManufacturingExecutionRun).where(
+            ManufacturingExecutionRun.name == "dated-revision-execution",
+        ))
+        released_order = session.scalar(select(ProductionOrder).where(
+            ProductionOrder.execution_run_id == run.id,
+            ProductionOrder.reference == released_reference,
+        ))
+        history_after = [
+            (row.id, row.event_date, row.sequence, row.status, row.reason_code,
+             row.source, row.detail_json, row.idempotency_key)
+            for row in session.scalars(select(ProductionOrderEvent).where(
+                ProductionOrderEvent.production_order_id == released_order.id,
+            ).order_by(ProductionOrderEvent.sequence)).all()
+        ]
+        assert history_after[:len(history_before)] == history_before
+        assert [
+            (row.id, row.order_id, row.order_line_id, row.allocated_good_quantity)
+            for row in session.scalars(select(ProductionOrderPegging).where(
+                ProductionOrderPegging.production_order_id == released_order.id,
+            ).order_by(ProductionOrderPegging.order_line_id)).all()
+        ] == pegging_before
+        assert [
+            (row.id, row.requirement_id, row.inventory_reservation_id, row.reserved_quantity,
+             row.reservation_date, row.reservation_key)
+            for row in session.scalars(select(ProductionMaterialReservation).where(
+                ProductionMaterialReservation.production_order_id == released_order.id,
+            ).order_by(ProductionMaterialReservation.id)).all()
+        ] == reservations_before
+        connection = session.connection()
+        assert connection.execute(
+            text("SELECT * FROM journal_entries ORDER BY id"),
+        ).all() == journal_entries_before
+        assert connection.execute(
+            text("SELECT * FROM journal_lines ORDER BY id"),
+        ).all() == journal_lines_before
+        opening_run_id = session.scalar(select(InventoryRun.id).where(
+            InventoryRun.run_key == OPENING_RUN_KEY,
+        ))
+        assert connection.execute(
+            text("SELECT * FROM inventory_movements WHERE run_id = :run_id ORDER BY id"),
+            {"run_id": opening_run_id},
+        ).all() == opening_movements_before
+        assert inventory_snapshot(
+            session, OPENING_RUN_KEY, date(2021, 1, 1),
+        ) == opening_snapshot_before
+    with mrp_ready.connect() as connection:
+        with pytest.raises(RuntimeError, match="cannot downgrade while execution plan revisions"):
+            _migration(connection, "downgrade", "d82c19f7a350")
+        connection.rollback()
+
+
+def test_revision_activation_serializes_with_released_order_cancellation(mrp_ready):
+    with Session(mrp_ready) as session:
+        _create_execution_with_horizon(session, "revision-cancel-race")
+    reference = _fund_and_release_order(mrp_ready, "revision-cancel-race")
+    with Session(mrp_ready) as session:
+        _plan_revision_source(session, "revision-cancel-race", REVISION_EFFECTIVE)
+        session.commit()
+
+    barrier = Barrier(2)
+
+    def activate_revision():
+        barrier.wait()
+        with Session(mrp_ready) as session:
+            try:
+                return create_execution_plan_revision(
+                    session, "revision-cancel-race", "revision-cancel-race-mrp-2",
+                    "revision-cancel-race-schedule-2", REVISION_EFFECTIVE,
+                )
+            except ValueError as exc:
+                return {"error": str(exc)}
+
+    def cancel_order():
+        barrier.wait()
+        with Session(mrp_ready) as session:
+            try:
+                return cancel_released_production_order(
+                    session, "revision-cancel-race", reference, REVISION_EFFECTIVE,
+                    "concurrent revision test",
+                )
+            except ValueError as exc:
+                return {"error": str(exc)}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        revision_future = pool.submit(activate_revision)
+        cancellation_future = pool.submit(cancel_order)
+        revision_result = revision_future.result()
+        cancellation_result = cancellation_future.result()
+
+    with Session(mrp_ready) as session:
+        run = session.scalar(select(ManufacturingExecutionRun).where(
+            ManufacturingExecutionRun.name == "revision-cancel-race",
+        ))
+        revisions = session.scalars(select(ExecutionPlanRevision).where(
+            ExecutionPlanRevision.execution_run_id == run.id,
+        ).order_by(ExecutionPlanRevision.revision_number)).all()
+        events = session.scalars(select(ExecutionPlanRevisionEvent).where(
+            ExecutionPlanRevisionEvent.execution_run_id == run.id,
+        ).order_by(ExecutionPlanRevisionEvent.sequence)).all()
+        order = session.scalar(select(ProductionOrder).where(
+            ProductionOrder.execution_run_id == run.id,
+            ProductionOrder.reference == reference,
+        ))
+        assert len(events) == 1 + 2 * (len(revisions) - 1)
+        if len(revisions) == 2:
+            assert "error" not in revision_result
+            assert "error" in cancellation_result
+            assert len(revisions) == 2
+            assert events[-2].status == "superseded"
+            assert events[-1].status == "active"
+            assert order.status == "released"
+        else:
+            assert "error" in revision_result
+            assert "stale" in revision_result["error"]
+            assert "error" not in cancellation_result
+            assert order.status == "cancelled"

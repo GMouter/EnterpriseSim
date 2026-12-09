@@ -29,6 +29,7 @@ from enterprisesim.execution.config import (
 )
 from enterprisesim.execution.models import (
     ExecutionPlanRevision,
+    ExecutionPlanRevisionEvent,
     ManufacturingExecutionRun,
     ProductionMaterialRequirement,
     ProductionMaterialReservation,
@@ -56,7 +57,8 @@ from enterprisesim.manufacturing.activation_models import ManufacturingRevision
 from enterprisesim.manufacturing.active import Snapshot, digest, master_fingerprint
 from enterprisesim.manufacturing.models import BomLine, BomVersion, Material, ProductProfile, WorkCentre
 from enterprisesim.models import Company
-from enterprisesim.mrp.models import MRPRun
+from enterprisesim.mrp.models import MRPCommitmentSnapshot, MRPRun
+from enterprisesim.execution.commitments import production_commitments
 from enterprisesim.scheduling.models import (
     ScheduleBatch,
     ScheduleBatchOrderLine,
@@ -93,21 +95,162 @@ def _execution_run(session: Session, name: str) -> ManufacturingExecutionRun:
     return run
 
 
-def _initial_revision(session: Session, run: ManufacturingExecutionRun) -> ExecutionPlanRevision:
+def _execution_revisions(
+    session: Session, run: ManufacturingExecutionRun,
+) -> list[ExecutionPlanRevision]:
     revisions = session.scalars(select(ExecutionPlanRevision).where(
-        ExecutionPlanRevision.execution_run_id == run.id
-    )).all()
-    if len(revisions) != 1:
-        raise ValueError("execution run must have exactly one initial plan revision")
-    revision = revisions[0]
+        ExecutionPlanRevision.execution_run_id == run.id,
+    ).order_by(ExecutionPlanRevision.revision_number)).all()
+    if not revisions:
+        raise ValueError("execution run has no plan revisions")
+    first = revisions[0]
     if (
-        revision.revision_number != 1 or revision.predecessor_revision_id is not None
-        or revision.mrp_run_id != run.mrp_run_id
-        or revision.scheduling_run_id != run.scheduling_run_id
-        or revision.effective_date != run.as_of_date or revision.input_hash != run.input_hash
+        first.revision_number != 1 or first.predecessor_revision_id is not None
+        or first.mrp_run_id != run.mrp_run_id
+        or first.scheduling_run_id != run.scheduling_run_id
+        or first.effective_date != run.as_of_date or first.input_hash != run.input_hash
     ):
         raise ValueError("initial plan revision does not match execution run lineage")
+    for previous, current in zip(revisions, revisions[1:]):
+        if (
+            current.revision_number != previous.revision_number + 1
+            or current.predecessor_revision_id != previous.id
+            or current.effective_date <= previous.effective_date
+        ):
+            raise ValueError("execution plan revision chain is invalid")
+    return revisions
+
+
+def _latest_plan_revision(
+    session: Session, run: ManufacturingExecutionRun,
+) -> ExecutionPlanRevision:
+    revisions = _execution_revisions(session, run)
+    events = session.scalars(select(ExecutionPlanRevisionEvent).where(
+        ExecutionPlanRevisionEvent.execution_run_id == run.id,
+    ).order_by(
+        ExecutionPlanRevisionEvent.event_date.desc(),
+        ExecutionPlanRevisionEvent.sequence.desc(),
+    ).limit(1)).all()
+    if len(events) != 1 or events[0].status != "active":
+        raise ValueError("execution run does not have one active latest plan revision")
+    active = session.get(ExecutionPlanRevision, events[0].plan_revision_id)
+    if active is None or active.id != revisions[-1].id:
+        raise ValueError("latest active plan revision does not match revision lineage")
+    return active
+
+
+def _active_plan_revision_at(
+    session: Session, run: ManufacturingExecutionRun, as_of: date,
+) -> ExecutionPlanRevision:
+    events = session.scalars(select(ExecutionPlanRevisionEvent).where(
+        ExecutionPlanRevisionEvent.execution_run_id == run.id,
+        ExecutionPlanRevisionEvent.event_date <= as_of,
+    ).order_by(
+        ExecutionPlanRevisionEvent.event_date,
+        ExecutionPlanRevisionEvent.sequence,
+    )).all()
+    if not events or events[-1].status != "active":
+        raise ValueError("execution run has no active plan revision as of the requested date")
+    revision = session.get(ExecutionPlanRevision, events[-1].plan_revision_id)
+    if revision is None:
+        raise ValueError("active execution plan revision is missing")
     return revision
+
+
+def _revision_input_hash(
+    execution_run_id: int,
+    revision_number: int,
+    predecessor_revision_id: int,
+    mrp: MRPRun,
+    schedule: SchedulingRun,
+    effective_date: date,
+    commitment_snapshot: dict[str, object],
+) -> str:
+    return _sha({
+        "execution_run_id": execution_run_id,
+        "revision_number": revision_number,
+        "predecessor_revision_id": predecessor_revision_id,
+        "mrp_run_id": mrp.id,
+        "mrp_input_hash": mrp.input_hash,
+        "scheduling_run_id": schedule.id,
+        "schedule_input_hash": schedule.input_hash,
+        "effective_date": effective_date,
+        "commitment_snapshot": commitment_snapshot,
+    })
+
+
+def _append_revision_event(
+    session: Session,
+    run: ManufacturingExecutionRun,
+    revision: ExecutionPlanRevision,
+    event_date: date,
+    status: str,
+    reason_code: str,
+) -> ExecutionPlanRevisionEvent:
+    latest_sequence = session.scalar(select(func.max(
+        ExecutionPlanRevisionEvent.sequence
+    )).where(ExecutionPlanRevisionEvent.execution_run_id == run.id)) or 0
+    event = ExecutionPlanRevisionEvent(
+        execution_run_id=run.id,
+        plan_revision_id=revision.id,
+        event_date=event_date,
+        sequence=latest_sequence + 1,
+        status=status,
+        reason_code=reason_code,
+    )
+    session.add(event)
+    session.flush()
+    return event
+
+
+def _revision_source_facts(
+    session: Session,
+    run: ManufacturingExecutionRun,
+    mrp: MRPRun,
+    schedule: SchedulingRun,
+    effective_date: date,
+) -> dict[str, object]:
+    if (
+        effective_date < run.as_of_date or effective_date > run.horizon_date
+        or mrp.as_of_date != effective_date or schedule.as_of_date != effective_date
+        or mrp.horizon_date != run.horizon_date or schedule.horizon_date != run.horizon_date
+    ):
+        raise ValueError("revision effective date must match source MRP and schedule dates")
+    if (
+        mrp.company_id != run.company_id
+        or mrp.order_run_id != run.sales_order_run_id
+        or mrp.credit_run_id != run.credit_run_id
+        or mrp.inventory_run_id != run.inventory_run_id
+        or mrp.manufacturing_revision_id != run.manufacturing_revision_id
+        or schedule.mrp_run_id != mrp.id
+        or schedule.company_id != run.company_id
+        or schedule.company_simulation_run_id != run.company_simulation_run_id
+        or schedule.credit_run_id != run.credit_run_id
+        or schedule.inventory_run_id != run.inventory_run_id
+        or schedule.procurement_run_id != mrp.procurement_run_id
+        or schedule.manufacturing_revision_id != run.manufacturing_revision_id
+    ):
+        raise ValueError("revision MRP and schedule source lineage is incompatible")
+    snapshot_row = session.scalar(select(MRPCommitmentSnapshot).where(
+        MRPCommitmentSnapshot.mrp_run_id == mrp.id,
+    ))
+    if snapshot_row is None or snapshot_row.execution_run_id != run.id:
+        raise ValueError("revision MRP run has no commitment snapshot for this execution run")
+    try:
+        saved_snapshot = json.loads(snapshot_row.snapshot_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError("revision MRP commitment snapshot is invalid JSON") from exc
+    current_snapshot = production_commitments(session, run.name, effective_date)
+    if saved_snapshot != current_snapshot:
+        raise ValueError("revision MRP commitment snapshot is stale")
+    validation = validate_schedule(session, schedule.id)
+    if not validation["valid"]:
+        raise ValueError("revision source schedule has persisted validation violations")
+    return {
+        "mrp": mrp,
+        "schedule": schedule,
+        "commitment_snapshot": current_snapshot,
+    }
 
 
 def _order_status_at(session: Session, order: ProductionOrder, as_of: date) -> str:
@@ -427,7 +570,8 @@ def create_execution_run(
         if existing is not None:
             if existing.input_hash != input_hash:
                 raise ValueError("execution run name already exists with different inputs")
-            _initial_revision(session, existing)
+            _execution_revisions(session, existing)
+            _latest_plan_revision(session, existing)
             return {"run": existing.name, "input_hash": existing.input_hash, "idempotent_replay": True}
         run = ManufacturingExecutionRun(
             name=name,
@@ -452,7 +596,7 @@ def create_execution_run(
         )
         session.add(run)
         session.flush()
-        session.add(ExecutionPlanRevision(
+        plan_revision = ExecutionPlanRevision(
             execution_run_id=run.id,
             revision_number=1,
             mrp_run_id=run.mrp_run_id,
@@ -460,8 +604,12 @@ def create_execution_run(
             effective_date=run.as_of_date,
             input_hash=run.input_hash,
             creation_source="execution_run_creation",
-        ))
+        )
+        session.add(plan_revision)
         session.flush()
+        _append_revision_event(
+            session, run, plan_revision, selected_as_of, "active", "initial_plan_activated",
+        )
         return {
             "run": run.name,
             "scheduling_run": schedule.name,
@@ -475,6 +623,91 @@ def create_execution_run(
             "release_window_days": run.release_window_days,
             "input_hash": input_hash,
             "idempotent_replay": False,
+        }
+
+
+def create_execution_plan_revision(
+    session: Session,
+    execution_run_name: str,
+    mrp_run_name: str,
+    schedule_run_name: str,
+    effective_date: date,
+) -> dict[str, object]:
+    """Atomically activate a new dated plan, superseding unreleased prior work."""
+    with session.begin():
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        run = session.scalar(select(ManufacturingExecutionRun).where(
+            ManufacturingExecutionRun.name == execution_run_name,
+        ).with_for_update())
+        if run is None:
+            raise ValueError(f"manufacturing execution run not found: {execution_run_name}")
+        revisions = _execution_revisions(session, run)
+        previous = _latest_plan_revision(session, run)
+        if effective_date <= previous.effective_date:
+            raise ValueError("new plan revision must have a later effective date")
+        latest_order_event_date = session.scalar(select(func.max(
+            ProductionOrderEvent.event_date
+        )).where(ProductionOrderEvent.execution_run_id == run.id))
+        if latest_order_event_date is not None and latest_order_event_date > effective_date:
+            raise ValueError("revision effective date cannot precede recorded production order events")
+        mrp = session.scalar(select(MRPRun).where(MRPRun.name == mrp_run_name))
+        schedule = session.scalar(select(SchedulingRun).where(SchedulingRun.name == schedule_run_name))
+        if mrp is None or schedule is None:
+            raise ValueError("revision source MRP run or schedule was not found")
+        source = _revision_source_facts(session, run, mrp, schedule, effective_date)
+        revision_number = len(revisions) + 1
+        input_hash = _revision_input_hash(
+            run.id, revision_number, previous.id, mrp, schedule, effective_date,
+            source["commitment_snapshot"],
+        )
+        revision = ExecutionPlanRevision(
+            execution_run_id=run.id,
+            revision_number=revision_number,
+            mrp_run_id=mrp.id,
+            scheduling_run_id=schedule.id,
+            effective_date=effective_date,
+            predecessor_revision_id=previous.id,
+            input_hash=input_hash,
+            creation_source="dated_replanning",
+        )
+        session.add(revision)
+        session.flush()
+
+        orders = session.scalars(select(ProductionOrder).where(
+            ProductionOrder.execution_run_id == run.id,
+        ).order_by(ProductionOrder.id)).all()
+        superseded_count = 0
+        for order in orders:
+            if order.plan_revision_id == previous.id:
+                status = _order_status_at(session, order, effective_date)
+                if status not in {"released", "cancelled"}:
+                    superseded_count += 1
+                    _append_order_event(
+                        session, run, order, effective_date, "resource_blocked",
+                        "plan_revision_superseded", "plan_revision_activation",
+                        {"superseded_by_revision": revision_number},
+                    )
+
+        _append_revision_event(
+            session, run, previous, effective_date, "superseded",
+            "superseded_by_revision",
+        )
+        _append_revision_event(
+            session, run, revision, effective_date, "active", "plan_revision_activated",
+        )
+        return {
+            "run": run.name,
+            "revision_number": revision.revision_number,
+            "revision_id": revision.id,
+            "predecessor_revision_number": previous.revision_number,
+            "mrp_run": mrp.name,
+            "schedule_run": schedule.name,
+            "effective_date": effective_date.isoformat(),
+            "input_hash": input_hash,
+            "superseded_unreleased_orders": superseded_count,
+            "additional_releases_authorized": False,
+            "capacity_continuity": "not_implemented",
         }
 
 
@@ -515,9 +748,15 @@ def _routing_snapshot(
 
 def generate_production_orders(session: Session, execution_run_name: str) -> dict[str, object]:
     with session.begin():
-        run = _execution_run(session, execution_run_name)
-        plan_revision = _initial_revision(session, run)
-        schedule = session.get(SchedulingRun, run.scheduling_run_id)
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        run = session.scalar(select(ManufacturingExecutionRun).where(
+            ManufacturingExecutionRun.name == execution_run_name,
+        ).with_for_update())
+        if run is None:
+            raise ValueError(f"manufacturing execution run not found: {execution_run_name}")
+        plan_revision = _latest_plan_revision(session, run)
+        schedule = session.get(SchedulingRun, plan_revision.scheduling_run_id)
         if schedule is None:
             raise ValueError("source schedule is missing")
         validation = validate_schedule(session, schedule.id)
@@ -536,15 +775,17 @@ def generate_production_orders(session: Session, execution_run_name: str) -> dic
         ).order_by(ScheduleBatch.scheduled_start_at, ScheduleBatch.requested_delivery_date,
                    ScheduleBatch.id)).all()
         existing = session.scalars(select(ProductionOrder).where(
-            ProductionOrder.execution_run_id == run.id
+            ProductionOrder.execution_run_id == run.id,
+            ProductionOrder.plan_revision_id == plan_revision.id,
         )).all()
         if existing:
             if len(existing) != len(batches):
-                raise ValueError("execution run contains an incomplete production order population")
+                raise ValueError("execution plan revision contains an incomplete production order population")
             if any(order.plan_revision_id != plan_revision.id for order in existing):
                 raise ValueError("production order plan revision does not match execution lineage")
             return {
                 "run": run.name,
+                "revision_number": plan_revision.revision_number,
                 "source_scheduled_batch_count": len(batches),
                 "production_orders_created": len(existing),
                 "idempotent_replay": True,
@@ -586,8 +827,11 @@ def generate_production_orders(session: Session, execution_run_name: str) -> dic
                 frozen_bom_json=_json(bom_snapshot),
                 frozen_routing_json=_json(routing_json),
                 frozen_input_hash=input_hash,
-                created_date=run.as_of_date,
-                status="awaiting_release",
+                created_date=plan_revision.effective_date,
+                status=(
+                    "awaiting_release" if plan_revision.revision_number == 1
+                    else "resource_blocked"
+                ),
             )
             session.add(order)
             session.flush()
@@ -644,21 +888,34 @@ def generate_production_orders(session: Session, execution_run_name: str) -> dic
             session.add(ProductionOrderEvent(
                 execution_run_id=run.id,
                 production_order_id=order.id,
-                event_date=run.as_of_date,
+                event_date=plan_revision.effective_date,
                 sequence=1,
-                status="awaiting_release",
-                reason_code="production_order_created",
+                status=(
+                    "awaiting_release" if plan_revision.revision_number == 1
+                    else "resource_blocked"
+                ),
+                reason_code=(
+                    "production_order_created" if plan_revision.revision_number == 1
+                    else "capacity_continuity_not_implemented"
+                ),
                 source="schedule_snapshot",
-                detail_json=_json({"schedule_batch_id": batch.id}),
-                idempotency_key=f"execution-order:{order.id}:{run.as_of_date.isoformat()}:1",
+                detail_json=_json({
+                    "schedule_batch_id": batch.id,
+                    "plan_revision_number": plan_revision.revision_number,
+                }),
+                idempotency_key=(
+                    f"execution-order:{order.id}:{plan_revision.effective_date.isoformat()}:1"
+                ),
             ))
             created += 1
         session.flush()
         return {
             "run": run.name,
+            "revision_number": plan_revision.revision_number,
             "source_scheduled_batch_count": len(batches),
             "production_orders_created": created,
             "idempotent_replay": False,
+            "additional_releases_authorized": plan_revision.revision_number == 1,
         }
 
 
@@ -873,7 +1130,10 @@ def release_production_orders(
         ).with_for_update())
         if run is None:
             raise ValueError(f"manufacturing execution run not found: {execution_run_name}")
-        plan_revision = _initial_revision(session, run)
+        latest_revision = _latest_plan_revision(session, run)
+        if as_of < latest_revision.effective_date:
+            raise ValueError("release date precedes the latest activated plan revision")
+        active_revision = _active_plan_revision_at(session, run, as_of)
         if as_of < run.as_of_date or as_of > run.horizon_date:
             raise ValueError("release date is outside the execution run")
         inventory_run = session.get(InventoryRun, run.inventory_run_id)
@@ -887,7 +1147,8 @@ def release_production_orders(
         if order_references:
             query = query.where(ProductionOrder.reference.in_(order_references))
         orders = sorted(session.scalars(query).all(), key=lambda row: _order_sort_key(run, row))
-        if any(order.plan_revision_id != plan_revision.id for order in orders):
+        revision_ids = {revision.id for revision in _execution_revisions(session, run)}
+        if any(order.plan_revision_id not in revision_ids for order in orders):
             raise ValueError("production order plan revision does not match execution lineage")
         if order_references and len(orders) != len(set(order_references)):
             raise ValueError("one or more requested production order references do not exist in this run")
@@ -910,6 +1171,17 @@ def release_production_orders(
             if status == "cancelled":
                 continue
             if status == "released":
+                continue
+            if order.plan_revision_id != active_revision.id:
+                _append_order_event(
+                    session, run, order, as_of, "resource_blocked",
+                    "plan_revision_superseded", "release_assessment",
+                    {"active_revision_number": active_revision.revision_number},
+                )
+                blocked_counts["resource_blocked"] += 1
+                continue
+            if active_revision.revision_number > 1:
+                blocked_counts["resource_blocked"] += 1
                 continue
             if order.planned_start_at.date() < as_of:
                 _append_order_event(
@@ -1053,6 +1325,11 @@ def cancel_released_production_order(
         ).with_for_update())
         if run is None:
             raise ValueError(f"manufacturing execution run not found: {execution_run_name}")
+        latest_revision = _latest_plan_revision(session, run)
+        if as_of < latest_revision.effective_date:
+            raise ValueError("cancellation date precedes the latest activated plan revision")
+        if latest_revision.revision_number > 1 and as_of == latest_revision.effective_date:
+            raise ValueError("cancellation date must follow the latest plan revision effective date")
         if as_of < run.as_of_date or as_of > run.horizon_date:
             raise ValueError("cancellation date is outside the execution run")
         order = session.scalar(select(ProductionOrder).where(
@@ -1120,6 +1397,59 @@ def _active_reservation_quantity(
     )
 
 
+def _plan_revision_report(
+    session: Session, run: ManufacturingExecutionRun, as_of: date,
+) -> dict[str, object]:
+    revisions = _execution_revisions(session, run)
+    events = session.scalars(select(ExecutionPlanRevisionEvent).where(
+        ExecutionPlanRevisionEvent.execution_run_id == run.id,
+        ExecutionPlanRevisionEvent.event_date <= as_of,
+    ).order_by(
+        ExecutionPlanRevisionEvent.event_date,
+        ExecutionPlanRevisionEvent.sequence,
+    )).all()
+    latest_by_revision: dict[int, ExecutionPlanRevisionEvent] = {}
+    for event in events:
+        latest_by_revision[event.plan_revision_id] = event
+    active_event = events[-1] if events and events[-1].status == "active" else None
+    active_revision_number = None
+    if active_event is not None:
+        active_revision = session.get(ExecutionPlanRevision, active_event.plan_revision_id)
+        if active_revision is None:
+            raise ValueError("active execution plan revision is missing")
+        active_revision_number = active_revision.revision_number
+    return {
+        "active_revision_number": active_revision_number,
+        "plan_revisions": [
+            {
+                "revision_number": revision.revision_number,
+                "mrp_run_id": revision.mrp_run_id,
+                "scheduling_run_id": revision.scheduling_run_id,
+                "effective_date": revision.effective_date.isoformat(),
+                "status_as_of": (
+                    "not_yet_effective" if revision.id not in latest_by_revision
+                    else latest_by_revision[revision.id].status
+                ),
+                "input_hash": revision.input_hash,
+            }
+            for revision in revisions
+            if revision.effective_date <= as_of
+        ],
+        "plan_revision_events": [
+            {
+                "revision_number": session.get(
+                    ExecutionPlanRevision, event.plan_revision_id,
+                ).revision_number,
+                "event_date": event.event_date.isoformat(),
+                "sequence": event.sequence,
+                "status": event.status,
+                "reason_code": event.reason_code,
+            }
+            for event in events
+        ],
+    }
+
+
 def production_execution_report(
     session: Session, execution_run_name: str, as_of: date,
 ) -> dict[str, object]:
@@ -1130,6 +1460,9 @@ def production_execution_report(
         ProductionOrder.execution_run_id == run.id,
         ProductionOrder.created_date <= as_of,
     ).order_by(ProductionOrder.planned_start_at, ProductionOrder.reference)).all()
+    revisions = _execution_revisions(session, run)
+    revision_by_id = {revision.id: revision for revision in revisions}
+    revision_report = _plan_revision_report(session, run, as_of)
     counts: dict[str, int] = defaultdict(int)
     order_rows: list[dict[str, object]] = []
     blocked: list[dict[str, object]] = []
@@ -1141,8 +1474,13 @@ def production_execution_report(
             ProductionOrderEvent.event_date <= as_of,
         ).order_by(ProductionOrderEvent.event_date, ProductionOrderEvent.sequence)).all()
         latest = events[-1] if events else None
+        order_revision = revision_by_id.get(order.plan_revision_id)
+        if order_revision is None:
+            raise ValueError(f"production order has no valid plan revision: {order.reference}")
         row = {
             "reference": order.reference,
+            "plan_revision_number": order_revision.revision_number,
+            "plan_revision_effective_date": order_revision.effective_date.isoformat(),
             "status": status,
             "reason_code": None if latest is None else latest.reason_code,
             "product_id": order.product_id,
@@ -1233,6 +1571,7 @@ def production_execution_report(
         "source_schedule_run_id": run.scheduling_run_id,
         "source_mrp_run_id": run.mrp_run_id,
         "inventory_run_id": run.inventory_run_id,
+        **revision_report,
         "order_count": len(order_rows),
         "status_counts": dict(sorted(counts.items())),
         "blocked_order_count": len(blocked),
@@ -1347,10 +1686,10 @@ def validate_production_execution(
     if as_of < run.as_of_date or as_of > run.horizon_date:
         raise ValueError("validation date is outside the execution run")
     try:
-        plan_revision = _initial_revision(session, run)
+        plan_revisions = _execution_revisions(session, run)
     except ValueError as exc:
         issue("invalid_plan_revision", str(exc))
-        plan_revision = None
+        plan_revisions = []
     schedule = session.get(SchedulingRun, run.scheduling_run_id)
     mrp = session.get(MRPRun, run.mrp_run_id)
     inventory_run = session.get(InventoryRun, run.inventory_run_id)
@@ -1394,6 +1733,82 @@ def validate_production_execution(
             issue("invalid_source_schedule", "source schedule has persisted validation violations")
         if master_fingerprint(session, run.company_id) != revision.master_digest:
             issue("manufacturing_master_changed", "current manufacturing masters no longer match frozen revision")
+    revision_by_id = {row.id: row for row in plan_revisions}
+    schedule_by_revision: dict[int, SchedulingRun] = {}
+    batches_by_revision: dict[int, dict[int, ScheduleBatch]] = {}
+    active_revision_as_of: ExecutionPlanRevision | None = None
+    revision_events = session.scalars(select(ExecutionPlanRevisionEvent).where(
+        ExecutionPlanRevisionEvent.execution_run_id == run.id,
+    ).order_by(
+        ExecutionPlanRevisionEvent.event_date,
+        ExecutionPlanRevisionEvent.sequence,
+    )).all()
+    if plan_revisions:
+        expected_event_count = 1 + 2 * (len(plan_revisions) - 1)
+        if len(revision_events) != expected_event_count:
+            issue("plan_revision_event_count_mismatch",
+                  "revision activation history is incomplete or contains unexpected events")
+        for index, plan in enumerate(plan_revisions):
+            source_mrp = session.get(MRPRun, plan.mrp_run_id)
+            source_schedule = session.get(SchedulingRun, plan.scheduling_run_id)
+            if source_mrp is None or source_schedule is None:
+                issue("revision_source_missing", "plan revision references a missing MRP run or schedule")
+                continue
+            schedule_by_revision[plan.id] = source_schedule
+            if source_schedule.mrp_run_id != source_mrp.id:
+                issue("revision_source_lineage_mismatch",
+                      "revision schedule does not reference its recorded MRP source")
+            source_batches = session.scalars(select(ScheduleBatch).where(
+                ScheduleBatch.schedule_run_id == source_schedule.id,
+                ScheduleBatch.schedule_status == "scheduled",
+            )).all()
+            batches_by_revision[plan.id] = {row.id: row for row in source_batches}
+            activation_rows = [
+                event for event in revision_events
+                if event.plan_revision_id == plan.id and event.status == "active"
+            ]
+            supersession_rows = [
+                event for event in revision_events
+                if event.plan_revision_id == plan.id and event.status == "superseded"
+            ]
+            expected_superseded = index < len(plan_revisions) - 1
+            if (
+                len(activation_rows) != 1
+                or activation_rows[0].event_date != plan.effective_date
+                or len(supersession_rows) != int(expected_superseded)
+                or (expected_superseded and
+                    supersession_rows[0].event_date != plan_revisions[index + 1].effective_date)
+            ):
+                issue("plan_revision_activation_history_invalid",
+                      f"revision {plan.revision_number} activation/supersession dates are inconsistent")
+            if any(
+                event.plan_revision_id != plan.id
+                or event.event_date < run.as_of_date
+                or event.event_date > run.horizon_date
+                for event in [*activation_rows, *supersession_rows]
+            ):
+                issue("plan_revision_event_scope_invalid",
+                      f"revision {plan.revision_number} has an event outside its execution run dates")
+            if plan.revision_number > 1:
+                try:
+                    source_facts = _revision_source_facts(
+                        session, run, source_mrp, source_schedule, plan.effective_date,
+                    )
+                    expected_hash = _revision_input_hash(
+                        run.id, plan.revision_number, plan.predecessor_revision_id,
+                        source_mrp, source_schedule, plan.effective_date,
+                        source_facts["commitment_snapshot"],
+                    )
+                    if plan.input_hash != expected_hash:
+                        issue("revision_input_hash_mismatch",
+                              f"revision {plan.revision_number} fingerprint differs from its sources")
+                except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                    issue("revision_commitment_snapshot_invalid",
+                          f"revision {plan.revision_number}: {exc}")
+        try:
+            active_revision_as_of = _active_plan_revision_at(session, run, as_of)
+        except ValueError as exc:
+            issue("active_plan_revision_invalid", str(exc))
     try:
         config = ExecutionConfig.model_validate_json(run.config_json)
         if digest(canonical_execution_config(config)) != run.config_hash:
@@ -1403,25 +1818,36 @@ def validate_production_execution(
     except (ValidationError, ValueError, TypeError) as exc:
         issue("invalid_execution_configuration", str(exc))
         config = load_execution_config()
-    batches = session.scalars(select(ScheduleBatch).where(
-        ScheduleBatch.schedule_run_id == run.scheduling_run_id,
-        ScheduleBatch.schedule_status == "scheduled",
-    )).all()
     orders = session.scalars(select(ProductionOrder).where(
         ProductionOrder.execution_run_id == run.id,
     ).order_by(ProductionOrder.reference)).all()
-    batch_by_id = {row.id: row for row in batches}
-    if len(orders) != len(batches):
-        issue("scheduled_batch_order_count_mismatch",
-              f"expected {len(batches)} production orders but found {len(orders)}")
+    orders_by_revision: dict[int, list[ProductionOrder]] = defaultdict(list)
+    for order in orders:
+        if order.plan_revision_id in revision_by_id:
+            orders_by_revision[order.plan_revision_id].append(order)
+    for plan in plan_revisions:
+        if plan.effective_date <= as_of:
+            expected_batches = batches_by_revision.get(plan.id, {})
+            actual_orders = orders_by_revision.get(plan.id, [])
+            if len(actual_orders) != len(expected_batches):
+                issue("scheduled_batch_order_count_mismatch",
+                      f"revision {plan.revision_number} expected {len(expected_batches)} orders "
+                      f"but found {len(actual_orders)}")
     if len({row.schedule_batch_id for row in orders}) != len(orders):
         issue("duplicate_schedule_batch_order", "more than one execution order links to a scheduled batch")
     company = session.get(Company, run.company_id)
     for order in orders:
-        if plan_revision is None or order.plan_revision_id != plan_revision.id:
+        order_revision = revision_by_id.get(order.plan_revision_id)
+        if order_revision is None:
             issue("production_order_revision_mismatch",
-                  "production order is not linked to its initial plan revision", order.reference)
-        batch = batch_by_id.get(order.schedule_batch_id)
+                  "production order is not linked to a known plan revision", order.reference)
+            continue
+        if order.created_date != order_revision.effective_date:
+            issue("production_order_effective_date_mismatch",
+                  "production order creation date differs from its plan revision effective date",
+                  order.reference)
+        order_schedule = schedule_by_revision.get(order_revision.id)
+        batch = batches_by_revision.get(order_revision.id, {}).get(order.schedule_batch_id)
         if batch is None:
             issue("unknown_schedule_batch", "order does not link to a scheduled source batch", order.reference)
             continue
@@ -1434,7 +1860,7 @@ def validate_production_execution(
             routing, source_operations = _routing_snapshot(session, batch)
             expected_hash = _sha({
                 "batch_id": batch.id,
-                "schedule_input_hash": schedule.input_hash if schedule else "",
+                "schedule_input_hash": order_schedule.input_hash if order_schedule else "",
                 "bom": frozen_bom,
                 "routing": routing,
                 "planned_start_quantity": str(batch.planned_start_quantity),
@@ -1575,6 +2001,12 @@ def validate_production_execution(
             ProductionOrderEvent.production_order_id == order.id,
             ProductionOrderEvent.event_date <= as_of,
         ).order_by(ProductionOrderEvent.event_date, ProductionOrderEvent.sequence)).all()
+        if order_revision.revision_number > 1 and any(
+            event_row.status == "released" for event_row in events
+        ):
+            issue("release_without_capacity_continuity",
+                  "a replanned production order was released before capacity continuity was implemented",
+                  order.reference)
         if any(event.event_date > as_of for event in events):
             issue("future_event_leaked", "future production event appears in as-of result", order.reference)
         for event_row in events:
@@ -1589,6 +2021,28 @@ def validate_production_execution(
                           order.reference)
                 elif lead_days > run.release_window_days:
                     issue("release_outside_window", "release was made outside the configured release window",
+                          order.reference)
+        next_revision = next(
+            (
+                revision_row for revision_row in plan_revisions
+                if revision_row.predecessor_revision_id == order_revision.id
+            ),
+            None,
+        )
+        if next_revision is not None and next_revision.effective_date <= as_of:
+            status_at_supersession = _order_status_at(session, order, next_revision.effective_date)
+            if status_at_supersession not in {"released", "cancelled"}:
+                supersession_event = session.scalar(select(ProductionOrderEvent).where(
+                    ProductionOrderEvent.production_order_id == order.id,
+                    ProductionOrderEvent.event_date == next_revision.effective_date,
+                ).order_by(ProductionOrderEvent.sequence.desc()).limit(1))
+                if (
+                    supersession_event is None
+                    or supersession_event.status != "resource_blocked"
+                    or supersession_event.reason_code != "plan_revision_superseded"
+                ):
+                    issue("superseded_order_still_releasable",
+                          "unreleased predecessor order lacks its supersession block",
                           order.reference)
         audits = session.scalars(select(ProductionReleaseAudit).where(
             ProductionReleaseAudit.production_order_id == order.id,
@@ -1702,12 +2156,21 @@ def validate_production_execution(
             inventory_snapshot(session, inventory_run.run_key, as_of)
         except ValueError as exc:
             issue("invalid_inventory_as_of", str(exc))
+    expected_batch_count = sum(
+        len(batches_by_revision.get(plan.id, {}))
+        for plan in plan_revisions if plan.effective_date <= as_of
+    )
+    active_revision_number = (
+        None if active_revision_as_of is None else active_revision_as_of.revision_number
+    )
     return {
         "run": run.name,
         "as_of": as_of.isoformat(),
         "valid": not violations,
-        "source_scheduled_batch_count": len(batches),
+        "active_revision_number": active_revision_number,
+        "source_scheduled_batch_count": expected_batch_count,
         "production_order_count": len(orders),
+        "additional_releases_authorized": active_revision_number == 1,
         "violations": violations,
     }
 
