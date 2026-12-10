@@ -24,6 +24,8 @@ from enterprisesim.execution.service import (
     validate_production_execution,
 )
 from enterprisesim.cli import main
+from enterprisesim.commercial.order_models import OrderRun, SalesOrder, SalesOrderEvent
+from enterprisesim.commercial.orders import set_credit_status
 from enterprisesim.inventory.models import (
     InventoryItem, InventoryLocation, InventoryRun, InventoryWarehouse,
 )
@@ -31,7 +33,9 @@ from enterprisesim.inventory.reports import inventory_snapshot
 from enterprisesim.inventory.service import OPENING_RUN_KEY, receive_inventory
 from enterprisesim.mrp.models import MRPCommitmentSnapshot, MRPRun
 from enterprisesim.mrp.service import plan_mrp
-from enterprisesim.scheduling.models import ScheduleCapacityPeriod, SchedulingRun
+from enterprisesim.scheduling.models import (
+    ScheduleCapacityPeriod, ScheduleOperation, ScheduleOperationSegment, SchedulingRun,
+)
 from enterprisesim.scheduling.service import (
     schedule_production,
     schedule_report,
@@ -233,6 +237,18 @@ def test_initial_revision_and_populated_migration_preserve_orders_and_reservatio
             release_production_orders(session, "revision-execution", AS_OF, order_references=[order_reference])
         with pytest.raises(ValueError, match="plan revision"):
             generate_production_orders(session, "revision-execution")
+        order.plan_revision_id = revision.id
+        pegging = session.scalar(select(ProductionOrderPegging).where(
+            ProductionOrderPegging.production_order_id == order.id,
+        ).order_by(ProductionOrderPegging.id))
+        assert pegging is not None
+        session.delete(pegging)
+        session.flush()
+        result = validate_production_execution(session, "revision-execution", AS_OF)
+        assert "commercial_pegging_mismatch" in {
+            violation["code"] for violation in result["violations"]
+        }
+        session.rollback()
 
 
 def _plan_revision_source(session, run_name, effective_date, revision_number=2):
@@ -245,6 +261,52 @@ def _plan_revision_source(session, run_name, effective_date, revision_number=2):
         f"{run_name}-mrp-{revision_number}",
         effective_date, REVISION_HORIZON, execution_run_name=run_name,
     )
+
+
+def test_commercial_credit_changes_blocked_or_stale_for_revision(mrp_ready):
+    with Session(mrp_ready) as session:
+        _create_execution_with_horizon(session, "commercial-revision-freshness")
+        order_run = session.scalar(select(OrderRun).where(OrderRun.name == "mrp-orders"))
+        commercial_change_date = min(REVISION_EFFECTIVE, order_run.horizon)
+        order = session.scalar(select(SalesOrder).join(
+            OrderRun, OrderRun.id == SalesOrder.run_id,
+        ).where(
+            OrderRun.name == "mrp-orders",
+            SalesOrder.created_date <= commercial_change_date,
+        ).order_by(SalesOrder.reference))
+        order_reference = order.reference
+
+    with Session(mrp_ready) as session:
+        with pytest.raises(ValueError, match="dated after the latest execution plan revision"):
+            set_credit_status(
+                session, "mrp-orders", order_reference, "released", AS_OF,
+                "same-date change is not allowed",
+            )
+
+    with Session(mrp_ready) as session:
+        _plan_revision_source(
+            session, "commercial-revision-freshness", REVISION_EFFECTIVE,
+        )
+        session.commit()
+
+    with Session(mrp_ready) as session:
+        session.add(SalesOrderEvent(
+            order_id=order.id,
+            event_date=REVISION_EFFECTIVE,
+            event_type="credit_status",
+            value="on_hold",
+            reason="post-snapshot freshness regression",
+        ))
+        session.commit()
+
+    with Session(mrp_ready) as session:
+        with pytest.raises(ValueError, match="commercial commitment snapshot is stale"):
+            create_execution_plan_revision(
+                session, "commercial-revision-freshness",
+                "commercial-revision-freshness-mrp-2",
+                "commercial-revision-freshness-schedule-2",
+                REVISION_EFFECTIVE,
+            )
 
 
 def test_dated_revision_preserves_release_history_and_blocks_new_releases(mrp_ready, capsys):
@@ -343,6 +405,26 @@ def test_dated_revision_preserves_release_history_and_blocks_new_releases(mrp_re
                 "carried_forward_committed_hours"
             ]
         ) > 0
+        released_order = session.scalar(select(ProductionOrder).where(
+            ProductionOrder.reference == released_reference,
+        ))
+        source_operation = session.scalar(select(ScheduleOperation).where(
+            ScheduleOperation.schedule_batch_id == released_order.schedule_batch_id,
+            ScheduleOperation.outsourced.is_(False),
+        ).order_by(ScheduleOperation.sequence))
+        segment = session.scalar(select(ScheduleOperationSegment).where(
+            ScheduleOperationSegment.operation_id == source_operation.id,
+        ).order_by(ScheduleOperationSegment.sequence))
+        assert segment is not None
+        original_machine_load = segment.machine_load_hours
+        segment.machine_load_hours += Decimal("1")
+        session.flush()
+        with pytest.raises(ValueError, match="segments do not reconcile"):
+            capacity_commitment_snapshot(
+                session, "dated-revision-execution", REVISION_EFFECTIVE,
+            )
+        segment.machine_load_hours = original_machine_load
+        session.flush()
         revised_periods = session.scalars(select(ScheduleCapacityPeriod).where(
             ScheduleCapacityPeriod.schedule_run_id == revision_schedule.id,
         )).all()

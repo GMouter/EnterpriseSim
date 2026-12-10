@@ -45,7 +45,12 @@ execution inventory branch, company, sales-order and credit runs, manufacturing
 revision, and matching effective/as-of dates and planning horizon. The MRP run
 must carry a commitment snapshot for this execution run. Activation compares
 that dated snapshot with persisted released commitments; stale snapshots are
-rejected. Effective dates must advance the revision chain and cannot precede
+rejected. Commercial demand and credit status are rebuilt from dated order
+cancellations, credit decisions, order credit-status events, and manual
+overrides. A changed MRP commercial snapshot blocks activation. Credit
+assessment, manual overrides, credit-status changes, and order cancellation
+serialize on the execution-run lock before changing their commercial records.
+Effective dates must advance the revision chain and cannot precede
 already-recorded order events.
 
 Activation appends a supersession event for the prior revision and an active
@@ -60,12 +65,16 @@ segments into dated machine and direct-labour capacity periods. The projection
 retains the originating order and plan revision, and records the effective
 cancellation date. Segments from cancelled orders stop occupying capacity on
 the cancellation date; elapsed segments remain commitments and are explicitly
-reported as unresolved because no physical execution is inferred. Superseded
-unreleased orders are not commitments. The capacity snapshot and deterministic
-fingerprint are persisted on the schedule, deducted from practical available
-capacity before new work is placed, and rechecked during activation under the
-execution-run lock. The independent schedule validator reconstructs released
-commitments from order, event, operation and source-segment records.
+reported as unresolved because no physical execution is inferred. An
+unresolved elapsed commitment blocks revision activation and further releases;
+the current phase has no physical execution-evidence entry path, so the block
+remains until that evidence workflow exists. Superseded unreleased orders are
+not commitments. The capacity snapshot and deterministic fingerprint are
+persisted on the schedule, deducted from practical available capacity before
+new work is placed, and rechecked during activation under the execution-run
+lock. The independent schedule validator reconstructs released commitments
+from order, event, operation and source-segment records, including source
+lineage, segment workload reconciliation, and commercial pegging.
 
 Capacity is currently hourly and aggregated by facility/work centre (machine)
 and facility (direct labour). The schema has no individual machine-asset
@@ -78,12 +87,15 @@ validation and concurrency review. A revised schedule is a capacity-aware
 planning projection, not authorization or proof of operational feasibility.
 
 Reports expose the active revision and revision states as of the requested
-date. Release and cancellation dates cannot be backdated across the latest
-activated revision; cancellations for a later revision must occur after its
-effective date. SQLite uses `BEGIN IMMEDIATE`; PostgreSQL locks the
-execution-run row so revision activation, release, cancellation, generation,
-and MRP/capacity snapshotting serialize on the same run. PostgreSQL concurrency
-has not been integration-tested.
+date. Release, cancellation, and commercial credit changes cannot be
+backdated across the latest activated revision; changes for a later revision
+must be dated after its effective date. SQLite uses `BEGIN IMMEDIATE`;
+PostgreSQL locks execution-run rows in ID order, then sales-order rows, then
+sales-order-line rows before later inventory reservation/balance work. Revision
+activation, release, cancellation, generation, commercial credit mutation,
+and MRP/capacity snapshotting serialize on the same run. PostgreSQL behavior
+assumes the database's default `READ COMMITTED` isolation; neither that
+isolation nor stronger levels have been integration-tested.
 
 Create a later revision schedule with
 `schedule-production --execution-run <run-name>`. The command locks the

@@ -9,13 +9,14 @@ from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from enterprisesim.commercial.credit_models import CreditDecision, CreditRun
+from enterprisesim.commercial.credit_models import CreditDecision, CreditManualOverride, CreditRun
 from enterprisesim.commercial.demand_models import CompanySimulationRun
 from enterprisesim.commercial.events import customer_state_at
 from enterprisesim.commercial.order_models import (
     OrderRun,
     SalesOrder,
     SalesOrderCancellation,
+    SalesOrderEvent,
     SalesOrderLine,
 )
 from enterprisesim.commercial.orders import checked_order_run
@@ -105,6 +106,48 @@ def _line_and_order_population(
         .order_by(SalesOrder.created_date, SalesOrder.reference, SalesOrder.id)
     ).all()
     order_by_id = {order.id: order for order in orders}
+    credit_status_by_order = {
+        order.id: "approved" if order.initial_credit_status == "released" else "pending"
+        for order in orders
+    }
+    credit_facts: dict[int, list[tuple[date, int, int, int, str, list[str]]]] = defaultdict(list)
+    if order_by_id:
+        for event in session.scalars(
+            select(SalesOrderEvent).where(
+                SalesOrderEvent.order_id.in_(order_by_id),
+                SalesOrderEvent.event_type == "credit_status",
+                SalesOrderEvent.event_date <= as_of,
+            )
+        ):
+            status = (
+                "approved" if event.value == "released"
+                else "held" if event.value == "on_hold"
+                else "pending"
+            )
+            credit_facts[event.order_id].append((
+                event.event_date, 1, 0, event.id, status,
+                ["commercial_credit_status_event"],
+            ))
+        for override in session.scalars(
+            select(CreditManualOverride).where(
+                CreditManualOverride.run_id == credit_run.id,
+                CreditManualOverride.order_id.in_(order_by_id),
+                CreditManualOverride.decision_date <= as_of,
+            )
+        ):
+            credit_facts[override.order_id].append((
+                override.decision_date, 2, 0, override.id, override.status,
+                ["manual_override"],
+            ))
+        for decision in decisions:
+            if decision.order_id in order_by_id:
+                credit_facts[decision.order_id].append((
+                    decision.decision_date, 0, decision.sequence, decision.id,
+                    decision.status, json.loads(decision.reason_codes_json),
+                ))
+        for order_id, facts in credit_facts.items():
+            credit_status_by_order[order_id] = sorted(facts)[-1][4]
+
     line_rows = session.scalars(
         select(SalesOrderLine)
         .where(SalesOrderLine.order_id.in_(order_by_id))
@@ -131,8 +174,9 @@ def _line_and_order_population(
     decision_facts: list[dict[str, object]] = []
     for order in orders:
         decision = latest.get(order.id)
-        status = "pending" if decision is None else decision.status
-        reasons = [] if decision is None else json.loads(decision.reason_codes_json)
+        status = credit_status_by_order[order.id]
+        latest_fact = sorted(credit_facts.get(order.id, []))[-1] if credit_facts.get(order.id) else None
+        reasons = [] if latest_fact is None else latest_fact[5]
         if order.customer_id not in state_by_customer:
             state_by_customer[order.customer_id] = customer_state_at(
                 session, company_run.id, order.customer_id, state_date,
@@ -157,6 +201,11 @@ def _line_and_order_population(
             "decision_id": None if decision is None else decision.id,
             "decision_date": None if decision is None else decision.decision_date,
             "status": status,
+            "status_source": (
+                "initial_order" if latest_fact is None
+                else ("credit_decision", "order_event", "manual_override")[latest_fact[1]]
+            ),
+            "status_effective_date": None if latest_fact is None else latest_fact[0],
             "reason_codes": reasons,
             "eligibility": eligibility,
         })
@@ -426,6 +475,13 @@ def plan_mrp(
         commitment_snapshot = None
         committed_by_line: dict[int, Decimal] = {}
         if execution_run is not None:
+            order_ids = session.scalars(select(SalesOrder.id).where(
+                SalesOrder.run_id == order_run.id,
+            ).order_by(SalesOrder.id)).all()
+            if order_ids:
+                session.scalars(select(SalesOrder).where(
+                    SalesOrder.id.in_(order_ids),
+                ).order_by(SalesOrder.id).with_for_update()).all()
             line_ids = session.scalars(select(SalesOrderLine.id).join(
                 SalesOrder, SalesOrder.id == SalesOrderLine.order_id
             ).where(SalesOrder.run_id == order_run.id).order_by(SalesOrderLine.id)).all()

@@ -24,6 +24,7 @@ from enterprisesim.commercial.credit_models import (
     CustomerCreditExposure,
 )
 from enterprisesim.commercial.demand_models import CompanySimulationRun
+from enterprisesim.commercial.execution_locks import lock_execution_branches_for_commercial_change
 from enterprisesim.commercial.events import customer_state_at
 from enterprisesim.commercial.health import load_health_config
 from enterprisesim.commercial.order_models import SalesOrder, SalesOrderCancellation, SalesOrderLine
@@ -505,11 +506,14 @@ def assess_credit(
         raise ValueError(f"credit policy not found: {policy_name}")
     fingerprint = policy_fingerprint(policy)
     with session.begin():
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         credit_run, order_run, snapshot, population, replay = _assessment_run(
             session, run_name, order_run_name, snapshot_name, policy, fingerprint, config, when, reassess)
         if replay:
             return {"credit_run": run_name, "order_run": order_run_name, "policy": policy_name,
                     "as_of": when.isoformat(), "idempotent_replay": True}
+        lock_execution_branches_for_commercial_change(session, order_run.id, when)
         result = _assess(session, credit_run, order_run, snapshot, population, policy, when)
         result["idempotent_replay"] = False
         return result
@@ -570,11 +574,17 @@ def add_manual_override(
     if status not in {"approved", "held", "rejected"} or not authorized_by.strip() or not reason.strip():
         raise ValueError("manual credit override requires a valid decision, authorizer and reason")
     with session.begin():
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         credit_run = session.scalar(select(CreditRun).where(CreditRun.name == run_name))
         if credit_run is None:
             raise ValueError(f"credit run not found: {run_name}")
+        lock_execution_branches_for_commercial_change(
+            session, credit_run.order_run_id, when,
+        )
         order = session.scalar(select(SalesOrder).where(
-            SalesOrder.run_id == credit_run.order_run_id, SalesOrder.reference == order_reference))
+            SalesOrder.run_id == credit_run.order_run_id, SalesOrder.reference == order_reference,
+        ).with_for_update())
         if order is None:
             raise ValueError(f"sales order not found: {order_reference}")
         prior = session.scalar(select(CreditDecision.decision_date).where(

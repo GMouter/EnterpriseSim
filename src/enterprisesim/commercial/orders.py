@@ -8,6 +8,8 @@ from decimal import Decimal, ROUND_HALF_UP
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from enterprisesim.commercial.execution_locks import lock_execution_branches_for_commercial_change
+
 from enterprisesim.commercial.demand_models import CompanySimulationRun, PurchaseRequest
 from enterprisesim.commercial.order_models import (
     OrderRun,
@@ -196,8 +198,10 @@ def cancel_order_line(session: Session, run_name: str, order_reference: str, sku
         run = checked_order_run(session, run_name)
         if when > run.horizon:
             raise ValueError("cancellation date exceeds order run horizon")
+        lock_execution_branches_for_commercial_change(session, run.id, when)
         order = session.scalar(select(SalesOrder).where(
-            SalesOrder.run_id == run.id, SalesOrder.reference == order_reference))
+            SalesOrder.run_id == run.id, SalesOrder.reference == order_reference,
+        ).with_for_update())
         if order is None:
             raise ValueError("sales order not found")
         if when < order.created_date:
@@ -241,9 +245,13 @@ def set_credit_status(session: Session, run_name: str, order_reference: str,
     if status not in {"pending_approval", "released", "on_hold"} or not reason.strip():
         raise ValueError("invalid credit status or reason")
     with session.begin():
+        if session.get_bind().dialect.name == "sqlite":
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
         run = checked_order_run(session, run_name)
+        lock_execution_branches_for_commercial_change(session, run.id, when)
         order = session.scalar(select(SalesOrder).where(
-            SalesOrder.run_id == run.id, SalesOrder.reference == order_reference))
+            SalesOrder.run_id == run.id, SalesOrder.reference == order_reference,
+        ).with_for_update())
         if order is None:
             raise ValueError("sales order not found")
         if when < order.created_date or when > run.horizon:

@@ -59,7 +59,7 @@ from enterprisesim.manufacturing.activation_models import ManufacturingRevision
 from enterprisesim.manufacturing.active import Snapshot, digest, master_fingerprint
 from enterprisesim.manufacturing.models import BomLine, BomVersion, Material, ProductProfile, WorkCentre
 from enterprisesim.models import Company
-from enterprisesim.mrp.models import MRPCommitmentSnapshot, MRPRun
+from enterprisesim.mrp.models import MRPCommitmentSnapshot, MRPOrderLine, MRPRun
 from enterprisesim.execution.commitments import production_commitments
 from enterprisesim.scheduling.models import (
     ScheduleBatch,
@@ -183,6 +183,80 @@ def _revision_input_hash(
     })
 
 
+def _lock_sales_order_lineage(
+    session: Session,
+    sales_order_run_id: int,
+    order_ids: list[int] | None = None,
+) -> None:
+    orders_query = select(SalesOrder).where(
+        SalesOrder.run_id == sales_order_run_id,
+    ).order_by(SalesOrder.id)
+    if order_ids is not None:
+        if not order_ids:
+            return
+        orders_query = orders_query.where(SalesOrder.id.in_(order_ids))
+    orders = session.scalars(orders_query.with_for_update()).all()
+    locked_order_ids = [order.id for order in orders]
+    if locked_order_ids:
+        session.scalars(select(SalesOrderLine).where(
+            SalesOrderLine.order_id.in_(locked_order_ids),
+        ).order_by(SalesOrderLine.id).with_for_update()).all()
+
+
+def _validate_revision_commercial_snapshot(
+    session: Session,
+    run: ManufacturingExecutionRun,
+    mrp: MRPRun,
+    effective_date: date,
+) -> None:
+    """Rebuild dated commercial demand and credit facts independently of the MRP rows."""
+    from enterprisesim.mrp.service import _line_and_order_population
+
+    order_run = session.get(OrderRun, mrp.order_run_id)
+    credit_run = session.get(CreditRun, mrp.credit_run_id)
+    company_run = session.get(CompanySimulationRun, run.company_simulation_run_id)
+    if order_run is None or credit_run is None or company_run is None:
+        raise ValueError("revision MRP commercial source is missing")
+
+    current_rows, _, _ = _line_and_order_population(
+        session, order_run, credit_run, effective_date, mrp.horizon_date, company_run,
+    )
+    current_by_line = {
+        row["line"].id: (
+            row["order"].id,
+            row["status"],
+            row["credit_status"],
+            row["outstanding"],
+            row["need_date"],
+        )
+        for row in current_rows
+    }
+    persisted_lines = session.scalars(select(MRPOrderLine).where(
+        MRPOrderLine.mrp_run_id == mrp.id,
+    ).order_by(MRPOrderLine.order_line_id)).all()
+    persisted_by_line = {
+        row.order_line_id: (
+            row.order_id,
+            row.eligibility,
+            row.credit_status,
+            row.outstanding_quantity,
+            row.need_date,
+        )
+        for row in persisted_lines
+    }
+    if current_by_line != persisted_by_line:
+        raise ValueError("revision MRP commercial commitment snapshot is stale")
+def _reject_unresolved_elapsed_capacity(snapshot: dict[str, object]) -> None:
+    unresolved = snapshot["unresolved_elapsed_commitments"]
+    if unresolved:
+        first = unresolved[0]
+        raise ValueError(
+            "revision transition blocked by unresolved elapsed released capacity "
+            f"for production order {first['production_order_reference']} "
+            f"({len(unresolved)} operation segments)"
+        )
+
+
 def _append_revision_event(
     session: Session,
     run: ManufacturingExecutionRun,
@@ -261,11 +335,15 @@ def _revision_source_facts(
     current_capacity_snapshot = capacity_commitment_snapshot(
         session, run.name, effective_date,
     )
+    _reject_unresolved_elapsed_capacity(current_capacity_snapshot)
     if (
         saved_capacity_snapshot != current_capacity_snapshot
         or schedule.capacity_snapshot_hash != current_capacity_snapshot["fingerprint"]
     ):
         raise ValueError("revision schedule capacity snapshot is stale")
+    _validate_revision_commercial_snapshot(
+        session, run, mrp, effective_date,
+    )
     validation = validate_schedule(session, schedule.id)
     if not validation["valid"]:
         raise ValueError("revision source schedule has persisted validation violations")
@@ -670,6 +748,7 @@ def create_execution_plan_revision(
         previous = _latest_plan_revision(session, run)
         if effective_date <= previous.effective_date:
             raise ValueError("new plan revision must have a later effective date")
+        _lock_sales_order_lineage(session, run.sales_order_run_id)
         latest_order_event_date = session.scalar(select(func.max(
             ProductionOrderEvent.event_date
         )).where(ProductionOrderEvent.execution_run_id == run.id))
@@ -1177,17 +1256,16 @@ def release_production_orders(
             raise ValueError("production order plan revision does not match execution lineage")
         if order_references and len(orders) != len(set(order_references)):
             raise ValueError("one or more requested production order references do not exist in this run")
-        line_ids = session.scalars(select(ProductionOrderPegging.order_line_id).join(
+        order_ids = session.scalars(select(ProductionOrderPegging.order_id).join(
             ProductionOrder, ProductionOrder.id == ProductionOrderPegging.production_order_id
         ).where(ProductionOrder.execution_run_id == run.id).distinct().order_by(
-            ProductionOrderPegging.order_line_id)).all()
-        if line_ids:
-            session.scalars(select(SalesOrderLine).where(SalesOrderLine.id.in_(line_ids))
-                            .order_by(SalesOrderLine.id).with_for_update()).all()
+            ProductionOrderPegging.order_id)).all()
+        _lock_sales_order_lineage(session, run.sales_order_run_id, order_ids)
         commitments = _released_commitments(session, run, as_of)
         created_reservations = 0
         release_count = 0
         blocked_counts: dict[str, int] = defaultdict(int)
+        capacity_snapshot = capacity_commitment_snapshot(session, run.name, as_of)
         before_quantity_hash, before_value_hash, movement_max_before = _physical_snapshot_hashes(
             session, inventory_run.run_key, as_of,
         )
@@ -1206,6 +1284,20 @@ def release_production_orders(
                 blocked_counts["resource_blocked"] += 1
                 continue
             if active_revision.revision_number > 1:
+                blocked_counts["resource_blocked"] += 1
+                continue
+            unresolved = capacity_snapshot["unresolved_elapsed_commitments"]
+            if unresolved:
+                _append_order_event(
+                    session, run, order, as_of, "resource_blocked",
+                    "unresolved_elapsed_capacity_commitments", "release_assessment",
+                    {
+                        "unresolved_segment_count": len(unresolved),
+                        "production_orders": sorted({
+                            row["production_order_reference"] for row in unresolved
+                        }),
+                    },
+                )
                 blocked_counts["resource_blocked"] += 1
                 continue
             if order.planned_start_at.date() < as_of:
@@ -1877,6 +1969,30 @@ def validate_production_execution(
         if batch is None:
             issue("unknown_schedule_batch", "order does not link to a scheduled source batch", order.reference)
             continue
+        expected_pegging = [
+            (
+                row.order_id, row.order_line_id, row.allocated_good_quantity,
+                row.requested_delivery_date, row.commercial_priority,
+            )
+            for row in session.scalars(select(ScheduleBatchOrderLine).where(
+                ScheduleBatchOrderLine.schedule_batch_id == batch.id,
+            ).order_by(ScheduleBatchOrderLine.order_line_id))
+        ]
+        actual_pegging = [
+            (
+                row.order_id, row.order_line_id, row.allocated_good_quantity,
+                row.requested_delivery_date, row.commercial_priority,
+            )
+            for row in session.scalars(select(ProductionOrderPegging).where(
+                ProductionOrderPegging.production_order_id == order.id,
+            ).order_by(ProductionOrderPegging.order_line_id, ProductionOrderPegging.id))
+        ]
+        if actual_pegging != expected_pegging:
+            issue(
+                "commercial_pegging_mismatch",
+                "production-order pegging differs from its immutable scheduled batch links",
+                order.reference,
+            )
         try:
             if company is None:
                 raise ValueError("execution company is missing")

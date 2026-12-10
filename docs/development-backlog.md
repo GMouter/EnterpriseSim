@@ -197,12 +197,49 @@ validation. The revision 2+ release safety gate remains in force pending Part
 machine asset identity is not represented in the current schema. PostgreSQL
 concurrency has not been integration-tested.
 
-The probe did not establish rejected-stock exclusion or future-receipt
-isolation end-to-end. Further Part 3 review should include validator corruption
-cases and concurrency review before the later-revision release gate changes.
-Isolated two-session tests for both material and commercial-demand competition
-each released one of two orders, blocked the other, preserved physical
-inventory pools, and retried without additional reservations.
+The Part 3 integrity pass now checks persisted production pegging against the
+scheduled batch links, verifies released operation lineage and segment
+workload totals, blocks transitions and releases when elapsed released work is
+unresolved, and includes dated credit-status events and manual overrides in
+MRP's commercial snapshot. Credit assessment, manual overrides, credit-status
+changes, and commercial cancellation acquire the execution-run lock before
+their write-side records. A focused regression confirms that an out-of-band
+credit-status change after MRP/schedule creation makes activation reject the
+stale commercial snapshot; another detects corrupted carried-forward machine
+load.
+
+This is not yet a complete Part 3 certification. The checked-in SQLite race
+coverage includes revision activation versus released-order cancellation, but
+does not yet deterministically exercise every requested race (activation
+versus release/commercial cancellation, concurrent generation, snapshot
+creation, reservation competition, rollback, and retry). PostgreSQL is not
+available in the current environment; PostgreSQL migrations, row locks,
+isolation, and deadlock/retry behavior remain unverified. Keep the revision
+2+ release safety gate enabled until those tests, independent corruption
+coverage, and a PostgreSQL integration run are complete. Part 4 should add
+physical execution evidence and a reviewed, database-specific release-gate
+decision; it must not infer completion of elapsed work.
+
+For a future isolated PostgreSQL migration check on Windows, install the
+optional `postgres` extra, start a disposable local container, then run Alembic
+against its test-only database URL (the project pytest fixtures themselves
+still use isolated SQLite databases):
+
+```powershell
+python -m pip install -e ".[postgres]"
+docker run --rm --name enterprisesim-pg-test `
+  -e POSTGRES_USER=enterprisesim_test `
+  -e POSTGRES_PASSWORD=local_test_only `
+  -e POSTGRES_DB=enterprisesim_test `
+  -p 55432:5432 -d postgres:16
+$env:ENTERPRISESIM_TEST_DATABASE_URL = "postgresql+psycopg://enterprisesim_test:local_test_only@127.0.0.1:55432/enterprisesim_test"
+python -c "import os; from alembic import command; from alembic.config import Config; c=Config('alembic.ini'); c.set_main_option('sqlalchemy.url', os.environ['ENTERPRISESIM_TEST_DATABASE_URL']); command.upgrade(c, 'head'); command.check(c); command.downgrade(c, 'base'); command.upgrade(c, 'head'); command.check(c)"
+docker rm -f enterprisesim-pg-test
+```
+
+This only verifies migration and schema drift behavior. A DSN-driven
+PostgreSQL application/concurrency test harness still needs to be added before
+the row-locking and transaction guarantees can be certified.
 
 The inventory-run uniqueness constraint ensures that one execution run owns
 its branch's production commitments. Removing it alone would let separate runs
@@ -211,9 +248,10 @@ released commitments using the existing commitment snapshot. Part 1 now
 provides same-run revision lineage, dated activation and supersession,
 transactional locking, snapshot freshness checks, validation, and
 as-of reporting. Part 2 carries released machine and labour commitments into
-subsequent revision schedules. Until Part 3's independent validation and
-concurrency review are complete, all later-revision orders remain blocked and
-revised schedules must not be presented as operationally feasible.
+subsequent revision schedules. The Part 3 release gate remains active until
+the remaining concurrency, PostgreSQL, and independent corruption checks are
+complete; revised schedules must not be presented as operationally feasible
+while later-revision releases are blocked.
 
 ## Performance and test workflow
 
@@ -225,6 +263,20 @@ revised schedules must not be presented as operationally feasible.
   and indexed economic observations within a run. Its final suite was 149
   tests in 283.75 seconds. The different test counts and single-run timings
   limit direct comparisons.
+- The Phase 3C.5A-R Part 3 instrumented full run passed 159 tests in 876.03
+  seconds. The plugin recorded 692.15 seconds across test call phases, 67.34
+  seconds of SQL execution, 598,922 SELECT statements, and 123,171 flushes.
+  The slowest revision scenario took 199.40 seconds and issued 184,844 SELECTs
+  with 27,650 flushes; the largest measured contributors are repeated
+  database-backed revision setup and validation work, not an individual slow
+  SQL statement. The two next-slowest cases were the dated MRP commitment
+  regression (63.13 seconds, 39,844 SELECTs) and the concurrent commercial
+  freshness scenario (44.05 seconds, 26,784 SELECTs). The run also recorded
+  25 scheduling and 42 MRP planning calls across the suite. This instrumented
+  159-test run is not directly comparable with the earlier 158-test,
+  1,224.80-second uninstrumented run; only one current environment was
+  measured. No performance shortcut was applied because the evidence does not
+  isolate a safe algorithmic correction.
 - On the same seeded test calls, uninstrumented commercial-event comparison
   fell from 56.17 to 14.02 seconds, MRP/scheduling/release from 13.07 to 7.98
   seconds, and pricing from 8.37 to 1.88 seconds. Instrumented SELECT counts

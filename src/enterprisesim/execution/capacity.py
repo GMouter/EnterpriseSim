@@ -92,7 +92,11 @@ def capacity_commitment_snapshot(
             raise ValueError(f"released production order has no valid revision: {order.reference}")
 
         source_batch = session.get(ScheduleBatch, order.schedule_batch_id)
-        if source_batch is None:
+        if (
+            source_batch is None
+            or source_batch.schedule_run_id != revision.scheduling_run_id
+            or source_batch.facility_id != order.facility_id
+        ):
             raise ValueError(f"released order source schedule batch is missing: {order.reference}")
         source_operations = session.scalars(select(ScheduleOperation).where(
             ScheduleOperation.schedule_batch_id == source_batch.id,
@@ -134,6 +138,11 @@ def capacity_commitment_snapshot(
                 raise ValueError(
                     f"released order operation has no persisted capacity segments: {order.reference}"
                 )
+            load_by_type: dict[str, dict[str, Decimal]] = {
+                "setup": {"machine": D(0), "labour": D(0)},
+                "processing": {"machine": D(0), "labour": D(0)},
+            }
+            seen_sequences: set[int] = set()
             for segment in segments:
                 if segment.segment_type not in {"setup", "processing"}:
                     raise ValueError(
@@ -153,6 +162,24 @@ def capacity_commitment_snapshot(
                     raise ValueError(
                         f"released order segment spans unsupported capacity slots: {order.reference}"
                     )
+                if segment.sequence in seen_sequences:
+                    raise ValueError(
+                        f"released order has duplicate capacity segments: {order.reference}"
+                    )
+                seen_sequences.add(segment.sequence)
+                load_by_type[segment.segment_type]["machine"] += segment.machine_load_hours
+                load_by_type[segment.segment_type]["labour"] += segment.labour_load_hours
+            if (
+                load_by_type["setup"]["machine"] != order_operation.setup_hours
+                or load_by_type["setup"]["labour"] != order_operation.setup_hours
+                or load_by_type["processing"]["machine"] != order_operation.machine_hours
+                or load_by_type["processing"]["labour"] != order_operation.labour_hours
+            ):
+                raise ValueError(
+                    f"released order capacity segments do not reconcile to operation workload: "
+                    f"{order.reference}"
+                )
+            for segment in segments:
                 if cancelled_at is not None and segment.start_at.date() >= cancelled_at:
                     continue
                 unresolved_elapsed = segment.end_at.date() < as_of
