@@ -1,7 +1,7 @@
 # Development backlog and known limitations
 
 This document records known limitations and deferred work through the
-Phase 3C.5A-R Part 1 replanning checkpoint.
+Phase 3C.5A-R Part 3B SQLite integrity workstream.
 It is a planning aid, not a commitment to implement every item in the listed
 order.
 
@@ -208,17 +208,11 @@ credit-status change after MRP/schedule creation makes activation reject the
 stale commercial snapshot; another detects corrupted carried-forward machine
 load.
 
-This is not yet a complete Part 3 certification. The checked-in SQLite race
-coverage includes revision activation versus released-order cancellation, but
-does not yet deterministically exercise every requested race (activation
-versus release/commercial cancellation, concurrent generation, snapshot
-creation, reservation competition, rollback, and retry). PostgreSQL is not
-available in the current environment; PostgreSQL migrations, row locks,
-isolation, and deadlock/retry behavior remain unverified. Keep the revision
-2+ release safety gate enabled until those tests, independent corruption
-coverage, and a PostgreSQL integration run are complete. Part 4 should add
-physical execution evidence and a reviewed, database-specific release-gate
-decision; it must not infer completion of elapsed work.
+At the Part 3A checkpoint, SQLite race and corruption coverage was incomplete
+and no PostgreSQL integration harness existed. Part 3B supersedes that
+checkpoint status with the focused coverage and opt-in migration harness
+summarized below. PostgreSQL application/concurrency behavior remains
+unverified.
 
 For a future isolated PostgreSQL migration check on Windows, install the
 optional `postgres` extra, start a disposable local container, then run Alembic
@@ -237,9 +231,10 @@ python -c "import os; from alembic import command; from alembic.config import Co
 docker rm -f enterprisesim-pg-test
 ```
 
-This only verifies migration and schema drift behavior. A DSN-driven
-PostgreSQL application/concurrency test harness still needs to be added before
-the row-locking and transaction guarantees can be certified.
+This historical recipe only covers migrations and schema drift. The current
+opt-in, isolated-schema migration harness is
+`tests/test_postgresql_opt_in.py`; application concurrency, row-locking,
+isolation and deadlock/retry behavior remain unverified.
 
 The inventory-run uniqueness constraint ensures that one execution run owns
 its branch's production commitments. Removing it alone would let separate runs
@@ -248,10 +243,9 @@ released commitments using the existing commitment snapshot. Part 1 now
 provides same-run revision lineage, dated activation and supersession,
 transactional locking, snapshot freshness checks, validation, and
 as-of reporting. Part 2 carries released machine and labour commitments into
-subsequent revision schedules. The Part 3 release gate remains active until
-the remaining concurrency, PostgreSQL, and independent corruption checks are
-complete; revised schedules must not be presented as operationally feasible
-while later-revision releases are blocked.
+subsequent revision schedules. Part 3B retains the release gate on SQLite,
+PostgreSQL, and unknown backends; revised schedules must not be presented as
+operationally feasible while later-revision releases are blocked.
 
 ## Performance and test workflow
 
@@ -305,3 +299,99 @@ while later-revision releases are blocked.
   flush frequency, repeated scheduling calendar calculations, and measured
   composite indexes. Do not compare instrumented timings with uninstrumented
   timings or introduce global caches for dated simulation state.
+
+## Phase 3C.5A-R Part 3B certification status
+
+Part 3B keeps the revision 2+ production-release gate active on every backend.
+The capability policy identifies SQLite as the certification target but
+intentionally continues to report revised release as disabled; PostgreSQL and
+unknown dialects are uncertified. The SQLite evidence assessment below passes,
+but the code gate was not removed in this phase.
+
+The focused corruption matrix is in
+[`tests/test_execution_integrity_part3b.py`](../tests/test_execution_integrity_part3b.py).
+It exercises revision-event history and predecessor lineage; missing and
+duplicate MRP commercial commitments; missing and duplicate production
+pegging; missing, duplicate and excessive material reservations; capacity
+snapshot fingerprint and carried machine/labour load corruption; missing and
+duplicate operation segments; invalid facility/work-centre identity;
+cancellation chronology; release from a superseded revision; elapsed
+commitments; generation idempotency; rollback; and SQLite writer-lock
+contention followed by a complete-operation retry. Existing
+`tests/test_mrp.py::test_independent_schedule_validator_detects_persisted_corruption`
+continues to cover machine overlap, pooled-labour over-allocation and routing
+precedence.
+
+Part 3B also uses independent sessions for competing revision activations,
+activation versus release, production cancellation, commercial cancellation
+and credit changes, concurrent order generation, MRP and capacity snapshot
+creation against cancellation, and inventory competition. Each race checks
+final persisted revision/order state or verifies that a stale snapshot cannot
+be activated. The inventory race is covered by
+`tests/test_checkpoint_competition.py::test_competing_orders_share_stock`;
+the earlier revision race is retained in
+`tests/test_execution_plan_revision.py::test_revision_activation_serializes_with_released_order_cancellation`.
+
+The elapsed-operation rule remains conservative: planned dates are not
+execution evidence. A valid pre-overdue replanning demonstration is available
+when a successor revision takes effect before carried-forward operations
+elapse. The existing April 1 scenario demonstrates revision activation,
+capacity projection and idempotent order generation while the release gate
+remains active. After an operation has elapsed without evidence, transition
+and release remain blocked. Part 4 must add explicit immutable execution
+events for released/not-started, started, partially completed, completed,
+suspended and cancelled work, with operation quantities, timestamps,
+resource identity, consumed machine/labour hours and quality disposition
+sufficient to reconcile remaining capacity. It must not synthesize completion
+or apply unsupported capacity adjustments.
+
+An opt-in PostgreSQL migration harness is available at
+[`tests/test_postgresql_opt_in.py`](../tests/test_postgresql_opt_in.py). It
+requires explicit opt-in and a DSN to a database ending in `_test`, checks that
+the public schema is empty, and confines migration work to a temporary schema.
+It does not certify PostgreSQL application behavior, row-level locking,
+isolation, deadlock handling or retry behavior. PostgreSQL was unavailable in
+the current environment (no PostgreSQL DSN or Docker executable); the harness
+was skipped. No PostgreSQL result should be inferred from SQLite.
+
+### Final verification and certification decision
+
+- Focused regression selection, including the Part 3B corruption/concurrency
+  matrix and the existing revision-capacity and cancellation regressions:
+  **38 passed**.
+- Final full suite: **195 passed, 1 skipped** (the opt-in PostgreSQL test),
+  **724.35 seconds**. It ran with `--durations=20`; no test was weakened or
+  removed.
+- Isolated SQLite migration lifecycle: upgrade to head, Alembic schema check,
+  downgrade to base, re-upgrade and schema check all passed. Alembic emitted
+  the existing foreign-key cycle warning for execution/schedule tables.
+- Accounting and opening subledgers: the full suite passed the opening
+  balance-sheet assertions (£52m assets, £32m liabilities, £20m equity), the
+  £12m / 150-row opening receivables reconciliation, and the revision scenario
+  asserting original journal entries/lines and opening inventory movements
+  and valuation are unchanged.
+- Performance: the full suite measured 724.35 seconds versus the previously
+  recorded 1,224.80-second run, but test counts and environment differ, so
+  this is not evidence of an application-level speedup. The instrumented
+  revision-capacity scenario took 199.38 seconds and recorded 184,846 SELECTs,
+  27,651 flushes, 64,917 INSERTs and 18,235 UPDATEs; 28.92 seconds were inside
+  SQL execution. That is effectively the same query/flush volume as the
+  earlier Part 3A profile (184,844 SELECTs and 27,650 flushes). Repeated
+  scenario construction and validation remain the dominant measured costs;
+  no safe targeted application optimization was established.
+
+**SQLite integrity certification: PASS.** The required corruption,
+serialization, snapshot freshness, rollback/retry, migration, accounting and
+opening-subledger checks pass. Recommend that a separate, reviewed change
+enable revision 2+ release on SQLite only, retaining the elapsed-commitment
+block and all existing commercial, material and capacity safety checks. This
+Part 3B branch deliberately leaves the gate active. **PostgreSQL: NOT
+CERTIFIED**; row locking, isolation, migration behavior on a live server and
+application concurrency were not exercised.
+
+Part 4 should add immutable operation-level execution evidence for released,
+started, partially completed, completed, suspended and cancelled work; actual
+quantities, timestamps, quality disposition and resource use must reconcile
+to frozen order/routing data before elapsed capacity can be resolved. Then
+demonstrate a positive revised release on certified SQLite before considering
+any PostgreSQL enablement.

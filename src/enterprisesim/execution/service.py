@@ -13,6 +13,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from enterprisesim.execution.capacity import capacity_commitment_snapshot
+from enterprisesim.execution.capabilities import revised_release_capability
 
 from enterprisesim.commercial.credit_models import CreditDecision, CreditManualOverride, CreditRun
 from enterprisesim.commercial.demand_models import CompanySimulationRun
@@ -1247,6 +1248,9 @@ def release_production_orders(
         ):
             raise ValueError("release date is outside the execution inventory run")
         config = ExecutionConfig.model_validate_json(run.config_json)
+        backend_capability = revised_release_capability(
+            session.get_bind().dialect.name,
+        )
         query = select(ProductionOrder).where(ProductionOrder.execution_run_id == run.id)
         if order_references:
             query = query.where(ProductionOrder.reference.in_(order_references))
@@ -1284,6 +1288,15 @@ def release_production_orders(
                 blocked_counts["resource_blocked"] += 1
                 continue
             if active_revision.revision_number > 1:
+                _append_order_event(
+                    session, run, order, as_of, "resource_blocked",
+                    backend_capability["reason"], "release_assessment",
+                    {
+                        "backend": backend_capability["backend"],
+                        "backend_certified": backend_capability["backend_certified"],
+                        "safety_gate_active": backend_capability["safety_gate_active"],
+                    },
+                )
                 blocked_counts["resource_blocked"] += 1
                 continue
             unresolved = capacity_snapshot["unresolved_elapsed_commitments"]
@@ -1419,6 +1432,7 @@ def release_production_orders(
             "orders_released": release_count,
             "inventory_reservations_created": created_reservations,
             "blocked_counts": dict(sorted(blocked_counts.items())),
+            "revised_release_capability": backend_capability,
             "excess_commitments_for_review": _commitment_excess(session, commitments, as_of),
             "inventory_physical_quantity_unchanged": True,
             "inventory_carrying_value_unchanged": True,
@@ -2123,7 +2137,7 @@ def validate_production_execution(
         status = _order_status_at(session, order, as_of)
         all_events = session.scalars(select(ProductionOrderEvent).where(
             ProductionOrderEvent.production_order_id == order.id,
-        ).order_by(ProductionOrderEvent.event_date, ProductionOrderEvent.sequence)).all()
+        ).order_by(ProductionOrderEvent.sequence)).all()
         if any(event.event_date > run.horizon_date for event in all_events):
             issue("event_outside_execution_horizon",
                   "production order history contains an event beyond the execution horizon",
@@ -2142,7 +2156,7 @@ def validate_production_execution(
         events = session.scalars(select(ProductionOrderEvent).where(
             ProductionOrderEvent.production_order_id == order.id,
             ProductionOrderEvent.event_date <= as_of,
-        ).order_by(ProductionOrderEvent.event_date, ProductionOrderEvent.sequence)).all()
+        ).order_by(ProductionOrderEvent.sequence)).all()
         if order_revision.revision_number > 1 and any(
             event_row.status == "released" for event_row in events
         ):
@@ -2171,6 +2185,42 @@ def validate_production_execution(
             ),
             None,
         )
+        released_event_dates: list[date] = []
+        for event_row in all_events:
+            if event_row.status == "released":
+                released_event_dates.append(event_row.event_date)
+                if next_revision is not None and next_revision.effective_date <= event_row.event_date:
+                    issue(
+                        "release_from_superseded_revision",
+                        "production order was released on or after its successor revision became effective",
+                        order.reference,
+                    )
+            elif event_row.status == "cancelled":
+                if not released_event_dates or event_row.event_date < released_event_dates[-1]:
+                    issue(
+                        "invalid_production_cancellation_date",
+                        "cancellation must follow a recorded release event",
+                        order.reference,
+                    )
+                try:
+                    effective_revision = _active_plan_revision_at(
+                        session, run, event_row.event_date,
+                    )
+                    if (
+                        effective_revision.revision_number > 1
+                        and event_row.event_date < effective_revision.effective_date
+                    ):
+                        issue(
+                            "invalid_production_cancellation_date",
+                            "cancellation must follow the active revision effective date",
+                            order.reference,
+                        )
+                except ValueError:
+                    issue(
+                        "invalid_production_cancellation_date",
+                        "cancellation has no active execution-plan revision",
+                        order.reference,
+                    )
         if next_revision is not None and next_revision.effective_date <= as_of:
             status_at_supersession = _order_status_at(session, order, next_revision.effective_date)
             if status_at_supersession not in {"released", "cancelled"}:
@@ -2206,6 +2256,7 @@ def validate_production_execution(
             ProductionMaterialReservation.production_order_id == order.id
         ).order_by(ProductionMaterialReservation.id)).all()
         active_by_requirement: dict[int, Decimal] = defaultdict(Decimal)
+        reserved_by_requirement: dict[int, Decimal] = defaultdict(Decimal)
         seen_inventory_reservation_ids: set[int] = set()
         for link in links:
             if link.inventory_reservation_id in seen_inventory_reservation_ids:
@@ -2245,6 +2296,7 @@ def validate_production_execution(
             ):
                 issue("reservation_unit_mismatch", "reserved material unit differs from frozen requirement",
                       order.reference)
+            reserved_by_requirement[link.requirement_id] += link.reserved_quantity
             active = _active_reservation_quantity(session, reservation.id, as_of)
             if active > link.reserved_quantity:
                 issue("reservation_event_quantity_mismatch",
@@ -2261,6 +2313,13 @@ def validate_production_execution(
                     issue("released_order_material_not_fully_reserved",
                           f"{requirement.material_code}: active={active_by_requirement[requirement.id]} "
                           f"required={requirement.required_quantity}", order.reference)
+                if reserved_by_requirement[requirement.id] != requirement.required_quantity:
+                    issue(
+                        "released_order_material_reservation_quantity_mismatch",
+                        f"{requirement.material_code}: linked={reserved_by_requirement[requirement.id]} "
+                        f"required={requirement.required_quantity}",
+                        order.reference,
+                    )
             if _commercial_blockers(session, run, order, as_of):
                 issue("commercially_ineligible_release",
                       "released order is not commercially/credit eligible as of release report date",

@@ -34,5 +34,6 @@ testpaths = ["tests"]
 markers = [
   "unit: isolated tests of a component or deterministic function",
   "integration: tests exercising database-backed services or CLI workflows",
+  "postgresql: opt-in tests requiring an isolated PostgreSQL test database",
   "scenario: tests exercising multi-stage simulation scenarios",
 ]

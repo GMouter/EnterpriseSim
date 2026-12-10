@@ -82,9 +82,118 @@ identity, so this is not machine-by-machine assignment. Reports include gross
 practical, carried-forward, newly scheduled and remaining hours by reporting
 period and resource, deferred quantities, and unresolved elapsed commitments.
 The release gate deliberately remains: revision 2+ production orders are
-resource-blocked and cannot be released until Part 3 completes independent
-validation and concurrency review. A revised schedule is a capacity-aware
-planning projection, not authorization or proof of operational feasibility.
+resource-blocked. A revised schedule is a capacity-aware planning projection,
+not authorization or proof of operational feasibility.
+
+### Part 3B SQLite integrity certification
+
+The revision-2-and-later production-release gate remains active. A backend
+capability policy still reports SQLite as not enabled and PostgreSQL and
+unknown backends as uncertified; none is currently allowed to release orders
+from a later revision. Release attempts include the backend-specific block
+reason in the persisted order event and response. Part 3B's SQLite
+certification assessment is PASS, but does not itself remove this gate; a
+separately reviewed change is required.
+
+The Part 3B corruption matrix is in
+[`tests/test_execution_integrity_part3b.py`](../tests/test_execution_integrity_part3b.py).
+It exercises revision activation history and predecessor lineage, commercial
+commitment and pegging reconciliation, carried machine/labour load and
+fingerprint reconstruction, operation segment and resource identity checks,
+material reservation completeness and quantity, cancellation chronology,
+superseded-order release blocking, elapsed commitments, idempotent generation,
+and transaction rollback. Database unique constraints are asserted for
+duplicate pegging, MRP commercial lines, operation segments, and inventory
+reservation links. The existing independent schedule corruption test also
+reconstructs machine overlap and pooled-labour over-allocation.
+
+| Invariant | Independent validator or constraint | Regression test | Result |
+|---|---|---|---|
+| More than one active revision; invalid predecessor | `validate_production_execution` | `test_multiple_active_revision_events_are_detected`; `test_incorrect_predecessor_is_detected` | PASS |
+| Missing/duplicate commercial commitments and pegging | Revision snapshot validation; pegging reconstruction; unique constraints | `test_missing_commercial_commitment_rejects_revision_activation`; `test_duplicate_commercial_commitment_is_rejected_by_database`; `test_missing_commercial_pegging_is_detected`; `test_duplicate_commercial_pegging_is_rejected_by_database` | PASS |
+| Machine/labour commitment amounts and carried-forward allocations | `validate_schedule` reconstructs order segments and capacity periods | `test_corrupt_machine_and_labour_commitments_are_detected`; `test_corrupt_carried_forward_load_is_independently_reconstructed`; `test_duplicate_carried_forward_capacity_allocation_is_detected` | PASS |
+| Missing/duplicate operation segments | Capacity projection reconciles segment workload; unique sequence constraint | `test_missing_operation_segment_invalidates_capacity_projection`; `test_duplicate_operation_segment_is_rejected_by_database` | PASS |
+| Invalid facility/work-centre identity | Capacity projection source lineage and resource checks | `test_invalid_facility_and_work_centre_identities_are_detected`; `test_incorrect_work_centre_identity_is_detected` | PASS |
+| Invalid or stale snapshot fingerprint | `validate_schedule` recomputes fingerprint and carried rows | `test_corrupt_capacity_totals_and_snapshot_fingerprint_are_detected`; snapshot race tests | PASS |
+| Missing, duplicate, or excessive reservations | `validate_production_execution` reconciles linked and active quantities; unique reservation link | `test_missing_material_reservation_is_detected`; `test_duplicate_reservation_link_is_rejected_by_database`; `test_excessive_material_reservation_is_detected` | PASS |
+| Cancellation chronology; release from superseded revision | `validate_production_execution` event/revision lineage | `test_invalid_production_cancellation_date_is_detected`; `test_invalid_release_from_superseded_revision_is_detected` | PASS |
+| Elapsed released work retained as unresolved | Capacity projection plus independent schedule reconstruction | `test_elapsed_released_operations_are_not_assumed_complete`; `test_validator_detects_elapsed_commitment_marked_as_resolved` | PASS |
+| Machine overlap and pooled labour over-allocation | Independent schedule validator | `tests/test_mrp.py::test_independent_schedule_validator_detects_persisted_corruption` | PASS |
+
+The concurrency regression matrix also passed: competing activation;
+activation versus release, production cancellation, commercial cancellation
+and credit change; concurrent order generation; MRP and capacity snapshot
+creation racing cancellation; explicit rollback and retry after SQLite writer
+contention; and shared-stock reservation competition. Coverage is in the
+corresponding `test_*` cases in `tests/test_execution_integrity_part3b.py`,
+plus `tests/test_checkpoint_competition.py::test_competing_orders_share_stock`
+and `tests/test_execution_plan_revision.py::test_revision_activation_serializes_with_released_order_cancellation`.
+
+The Part 3B SQLite concurrency tests use separate SQLAlchemy sessions and
+barrier-synchronized workers for competing activations, activation against
+release/cancellation/credit changes, concurrent order generation, and MRP
+and capacity snapshot creation against cancellation. Final database state and
+snapshot freshness are checked. The pre-existing
+[`tests/test_checkpoint_competition.py`](../tests/test_checkpoint_competition.py)
+coverage independently tests shared-stock release competition. SQLite
+transactions start with `BEGIN IMMEDIATE`; the execution-run writer lock
+therefore serializes activation, release, cancellation, generation, MRP
+snapshot creation, and capacity snapshot creation. Commercial changes acquire
+the same execution-run lock before order and order-line writes. Inventory
+reservation follows the execution and commercial locks. SQLite's configured
+driver busy timeout can wait for a competing writer; the service does not
+silently retry a failed transaction, so any surfaced lock error requires
+retrying the complete operation.
+
+PostgreSQL remains a separate, unverified workstream. Its intended lock order
+is execution-run rows in ascending ID order, sales-order rows, sales-order
+lines, then inventory reservation/balance rows; SQLite tests do not establish
+PostgreSQL row-locking or isolation guarantees. An opt-in migration harness is
+available in [`tests/test_postgresql_opt_in.py`](../tests/test_postgresql_opt_in.py).
+It requires an explicitly enabled DSN to a database whose name ends in
+`_test`, verifies the `public` schema has no tables or views, runs migrations
+inside a new random isolated schema, and removes only that schema afterward.
+For example, after creating a dedicated empty database and installing the
+optional driver:
+
+```powershell
+pip install -e ".[test,postgres]"
+$env:ENTERPRISESIM_RUN_POSTGRES_TESTS = "1"
+$env:ENTERPRISESIM_POSTGRES_TEST_DSN = "postgresql+psycopg://user:password@localhost/enterprisesim_part3b_test"
+python -m pytest -m postgresql tests/test_postgresql_opt_in.py -q
+Remove-Item Env:ENTERPRISESIM_RUN_POSTGRES_TESTS, Env:ENTERPRISESIM_POSTGRES_TEST_DSN
+```
+
+The harness is opt-in and was not run where PostgreSQL is unavailable. It
+currently certifies only isolated migration upgrade/downgrade behavior, not
+application concurrency or release safety.
+
+### Future execution evidence for elapsed capacity
+
+Elapsed scheduled dates never imply that work started or completed. The
+execution workflow needed to resolve an elapsed commitment is deferred; it
+must preserve an immutable, ordered evidence history with operation-level
+quantities, timestamps, authorizing user/source and reconciliation to the
+order's frozen routing and facility/work-centre identity. The required states
+and minimum evidence are:
+
+| Future state | Evidence required before changing remaining capacity |
+|---|---|
+| Released, not started | Existing release audit and reservations; no actual capacity is inferred. |
+| Started | Explicit start event for the order and operation, effective timestamp, source/user, and confirmation that the planned resource is correct. |
+| Partially completed | Start evidence plus cumulative completed-good quantity, rejected/scrapped quantity and actual consumed machine/labour hours; remaining work must reconcile to frozen routing and quantities. |
+| Completed | Explicit completion event, completion timestamp, final good/scrap disposition and reconciled actual resource usage; only the completed operation's future planned load may be removed. |
+| Suspended | Suspension timestamp and reason, completed quantity and consumed resource evidence, plus a reviewed remaining-work estimate; retain remaining capacity until a revised dated schedule accounts for it. |
+| Cancelled | Explicit cancellation event and effective timestamp. Unstarted future work may release capacity from that date; started work additionally requires completed/remaining quantities, consumed resources and quality disposition. |
+
+No such execution states or evidence records are implemented in Part 3B.
+A valid positive replanning demonstration is possible before released
+commitments become overdue: the prepared regression scenario activates a
+revision effective 1 April while its released operations remain in the
+forward plan. It demonstrates capacity-aware replanning and order generation
+only; the later-revision release gate still prevents operational release.
+Once an operation's planned end has elapsed without evidence, forward
+replanning/release remains blocked until Part 4 supplies the evidence path.
 
 Reports expose the active revision and revision states as of the requested
 date. Release, cancellation, and commercial credit changes cannot be
