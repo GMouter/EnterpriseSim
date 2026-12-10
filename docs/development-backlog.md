@@ -185,15 +185,24 @@ tests cover a concurrent activation/cancellation race and verify that journals
 and opening-inventory movements/snapshots remain unchanged. PostgreSQL locking
 has not been integration-tested.
 
-Capacity continuity is intentionally fail-closed: generated orders for
-revision 2 and later are resource-blocked and cannot be released. A valid
-revised schedule is not evidence that machine or labour capacity is available.
+Phase 3C.5A-R Part 2 adds dated capacity continuity for revision schedules:
+released order operation segments are carried into hourly work-centre machine
+and facility direct-labour periods; dated cancellation frees slots from its
+effective date; elapsed work remains explicitly unresolved; and superseded
+unreleased work is excluded. Schedules persist the commitment snapshot and
+fingerprint, allocate new work against remaining capacity, report deferred
+quantities and capacity rollups, and independently reconstruct commitments for
+validation. The revision 2+ release safety gate remains in force pending Part
+3. This is aggregate work-centre capacity, not individual-machine assignment;
+machine asset identity is not represented in the current schema. PostgreSQL
+concurrency has not been integration-tested.
+
 The probe did not establish rejected-stock exclusion or future-receipt
-isolation end-to-end. Additional independent-validation corruption cases also
-remain outstanding. Isolated two-session tests for both material and
-commercial-demand competition each released one of two orders, blocked the
-other, preserved physical inventory pools, and retried without additional
-reservations.
+isolation end-to-end. Further Part 3 review should include validator corruption
+cases and concurrency review before the later-revision release gate changes.
+Isolated two-session tests for both material and commercial-demand competition
+each released one of two orders, blocked the other, preserved physical
+inventory pools, and retried without additional reservations.
 
 The inventory-run uniqueness constraint ensures that one execution run owns
 its branch's production commitments. Removing it alone would let separate runs
@@ -201,10 +210,9 @@ each count only their own released orders. Later MRP plans can carry forward
 released commitments using the existing commitment snapshot. Part 1 now
 provides same-run revision lineage, dated activation and supersession,
 transactional locking, snapshot freshness checks, validation, and
-as-of reporting. Part 2 remains outstanding: reconcile already released
-machine and labour commitments, plus scheduled capacity, into subsequent
-revision capacity before authorizing any additional releases. Until Part 2 is
-implemented and validated, all later-revision orders remain blocked and
+as-of reporting. Part 2 carries released machine and labour commitments into
+subsequent revision schedules. Until Part 3's independent validation and
+concurrency review are complete, all later-revision orders remain blocked and
 revised schedules must not be presented as operationally feasible.
 
 ## Performance and test workflow

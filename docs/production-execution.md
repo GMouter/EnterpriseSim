@@ -37,7 +37,7 @@ only. Source demand, orders, credit decisions, schedules, procurement records,
 and accounting data are not mutated. A released order remains an authorization
 and reservation record, not evidence that production occurred.
 
-## Dated replanning revisions (Phase 3C.5A-R, Part 1)
+## Dated replanning revisions (Phase 3C.5A-R)
 
 `create-production-plan-revision` atomically adds and activates the next
 revision in the same execution run. Its MRP run and schedule must use the same
@@ -55,22 +55,40 @@ from the prior revision. Previously released orders, their reservations,
 commercial pegging, and all prior events remain unchanged. The inventory-run
 uniqueness constraint remains in force.
 
-**Capacity continuity is not implemented.** A later revision is planning-only:
-its generated orders start resource-blocked with
-`capacity_continuity_not_implemented`, and release refuses all revision 2+
-orders. Superseded unreleased orders cannot be released. Reports expose the
-active revision and revision states as of the requested date. Release and
-cancellation dates cannot be backdated across the latest activated revision;
-cancellations for a later revision must occur after its effective date.
-SQLite uses `BEGIN IMMEDIATE`; PostgreSQL locks the execution-run row so
-revision activation, release, cancellation, generation, and MRP commitment
-snapshotting serialize on the same run. PostgreSQL concurrency has not been
-integration-tested.
+Revision-aware scheduling projects released production-order operation
+segments into dated machine and direct-labour capacity periods. The projection
+retains the originating order and plan revision, and records the effective
+cancellation date. Segments from cancelled orders stop occupying capacity on
+the cancellation date; elapsed segments remain commitments and are explicitly
+reported as unresolved because no physical execution is inferred. Superseded
+unreleased orders are not commitments. The capacity snapshot and deterministic
+fingerprint are persisted on the schedule, deducted from practical available
+capacity before new work is placed, and rechecked during activation under the
+execution-run lock. The independent schedule validator reconstructs released
+commitments from order, event, operation and source-segment records.
 
-Part 2 must reconcile carried-forward machine and labour commitments against
-the revised schedule, including scheduled capacity already consumed or
-reserved. Until that work is implemented and validated, no later plan can
-authorize additional releases or be represented as operationally feasible.
+Capacity is currently hourly and aggregated by facility/work centre (machine)
+and facility (direct labour). The schema has no individual machine-asset
+identity, so this is not machine-by-machine assignment. Reports include gross
+practical, carried-forward, newly scheduled and remaining hours by reporting
+period and resource, deferred quantities, and unresolved elapsed commitments.
+The release gate deliberately remains: revision 2+ production orders are
+resource-blocked and cannot be released until Part 3 completes independent
+validation and concurrency review. A revised schedule is a capacity-aware
+planning projection, not authorization or proof of operational feasibility.
+
+Reports expose the active revision and revision states as of the requested
+date. Release and cancellation dates cannot be backdated across the latest
+activated revision; cancellations for a later revision must occur after its
+effective date. SQLite uses `BEGIN IMMEDIATE`; PostgreSQL locks the
+execution-run row so revision activation, release, cancellation, generation,
+and MRP/capacity snapshotting serialize on the same run. PostgreSQL concurrency
+has not been integration-tested.
+
+Create a later revision schedule with
+`schedule-production --execution-run <run-name>`. The command locks the
+execution run while projecting the capacity snapshot and storing the revised
+schedule. Activation rejects a changed commitment fingerprint.
 
 ## Frozen production inputs and material quantities
 

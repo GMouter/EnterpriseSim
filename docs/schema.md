@@ -116,10 +116,14 @@ retain source schedule/MRP/commercial/credit/manufacturing/procurement lineage,
 an isolated inventory-run link, effective configuration and input fingerprints.
 `execution_plan_revisions` records revision 1 for each run, its source MRP and
 schedule, effective date and input hash; generated production orders link to
-their source revision. `execution_plan_revision_events` stores immutable,
-dated activation and supersession state. Later revisions require a fresh
-execution-specific MRP commitment snapshot and remain unable to authorize
-releases until machine and labour capacity continuity is implemented.
+their source revision. `execution_plan_revision_events` stores immutable, dated activation and
+supersession state. Later revisions require fresh execution-specific MRP and
+capacity commitment snapshots. `production_schedule_runs` stores the
+execution-run identity, as-of date, canonical capacity snapshot and fingerprint
+used by a revised schedule; `production_schedule_capacity_periods` separates
+carried-forward committed hours from newly allocated hours. Capacity is
+aggregated hourly by work centre for machines and facility for direct labour.
+Later revisions remain unable to authorize releases pending Part 3 review.
 Production orders are generated only for scheduled batches and freeze their
 effective BOM, routing, and customer-order pegging. Dated events preserve
 release blocks, release, and explicit cancellation. Physical reservation

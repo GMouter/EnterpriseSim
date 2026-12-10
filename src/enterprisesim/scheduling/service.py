@@ -11,6 +11,13 @@ from sqlalchemy.orm import Session
 
 from enterprisesim.commercial.demand_models import CompanySimulationRun
 from enterprisesim.commercial.order_models import SalesOrder
+from enterprisesim.execution.capacity import capacity_commitment_snapshot
+from enterprisesim.execution.models import (
+    ManufacturingExecutionRun,
+    ProductionOrder,
+    ProductionOrderEvent,
+    ProductionOrderOperation,
+)
 from enterprisesim.manufacturing.active import Snapshot, digest, master_fingerprint
 from enterprisesim.manufacturing.design_comparison import product_operations
 from enterprisesim.manufacturing.models import (
@@ -23,6 +30,7 @@ from enterprisesim.manufacturing.models import (
 from enterprisesim.manufacturing.activation_models import ManufacturingRevision
 from enterprisesim.models import Company, Customer, Facility, Product, ProductDivision
 from enterprisesim.mrp.models import (
+    MRPCommitmentSnapshot,
     MRPMaterialPlan,
     MRPOrderLine,
     MRPProductionPlan,
@@ -66,6 +74,7 @@ def _periods(
     config: SchedulingConfig,
     overrides: CapacityOverrides,
     design_snapshot,
+    capacity_snapshot: dict[str, object] | None = None,
 ) -> tuple[dict[tuple[int, datetime], ScheduleCapacityPeriod],
            dict[tuple[int, datetime], ScheduleCapacityPeriod]]:
     factories = {
@@ -203,6 +212,17 @@ def _periods(
                         machine_periods[(centre.id, period_start)] = period
         start += timedelta(days=1)
     session.flush()
+    if capacity_snapshot is not None:
+        for committed_period in capacity_snapshot["period_totals"]:
+            period_start = datetime.fromisoformat(committed_period["period_start"])
+            facility_id = committed_period["facility_id"]
+            work_centre_id = committed_period["work_centre_id"]
+            machine = machine_periods.get((work_centre_id, period_start))
+            labour = labour_periods.get((facility_id, period_start))
+            if machine is not None:
+                machine.committed_hours = D(committed_period["machine_load_hours"])
+            if labour is not None:
+                labour.committed_hours = D(committed_period["labour_load_hours"])
     return machine_periods, labour_periods
 
 
@@ -236,9 +256,15 @@ def _allocate_segment(
                             Decimal, Decimal, datetime]] = []
     for period_start, machine_period, labour_period in periods:
         machine_remaining = (
-            machine_period.practical_capacity_hours - machine_period.allocated_hours
+            machine_period.practical_capacity_hours
+            - machine_period.committed_hours
+            - machine_period.allocated_hours
         )
-        labour_remaining = labour_period.practical_capacity_hours - labour_period.allocated_hours
+        labour_remaining = (
+            labour_period.practical_capacity_hours
+            - labour_period.committed_hours
+            - labour_period.allocated_hours
+        )
         if machine_load == 0:
             fraction = min(D(1), labour_remaining / remaining_labour) if remaining_labour else D(1)
         elif labour_load == 0:
@@ -370,6 +396,7 @@ def schedule_production(
     policy: str = "earliest_due_date",
     config: SchedulingConfig | None = None,
     overrides: CapacityOverrides | None = None,
+    execution_run_name: str | None = None,
 ) -> dict[str, object]:
     """Persist a planning-only finite-capacity schedule for one MRP branch."""
     config = config or load_scheduling_config()
@@ -381,6 +408,16 @@ def schedule_production(
     config_json = canonical_config(config)
     config_hash = policy_fingerprint(config, policy, overrides)
     with session.begin():
+        execution_run = None
+        capacity_snapshot = None
+        if execution_run_name is not None:
+            if session.get_bind().dialect.name == "sqlite":
+                session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            execution_run = session.scalar(select(ManufacturingExecutionRun).where(
+                ManufacturingExecutionRun.name == execution_run_name,
+            ).with_for_update())
+            if execution_run is None:
+                raise ValueError(f"manufacturing execution run not found: {execution_run_name}")
         mrp = session.scalar(select(MRPRun).where(MRPRun.name == mrp_run_name))
         if mrp is None:
             raise ValueError(f"MRP run not found: {mrp_run_name}")
@@ -388,6 +425,27 @@ def schedule_production(
             raise ValueError("MRP snapshot status cannot be scheduled")
         if as_of != mrp.as_of_date or horizon > mrp.horizon_date:
             raise ValueError("schedule dates must use the MRP as-of date and stay within its horizon")
+        if execution_run is not None:
+            mrp_snapshot = session.scalar(select(MRPCommitmentSnapshot).where(
+                MRPCommitmentSnapshot.mrp_run_id == mrp.id,
+            ))
+            if (
+                as_of < execution_run.as_of_date
+                or horizon != execution_run.horizon_date
+                or mrp.company_id != execution_run.company_id
+                or mrp.order_run_id != execution_run.sales_order_run_id
+                or mrp.credit_run_id != execution_run.credit_run_id
+                or mrp.inventory_run_id != execution_run.inventory_run_id
+                or mrp.manufacturing_revision_id != execution_run.manufacturing_revision_id
+                or mrp_snapshot is None
+                or mrp_snapshot.execution_run_id != execution_run.id
+            ):
+                raise ValueError(
+                    "revision schedule MRP lineage or dated execution commitment snapshot is incompatible"
+                )
+            capacity_snapshot = capacity_commitment_snapshot(
+                session, execution_run.name, as_of,
+            )
         # MRP company_id identifies the legal entity; resolve its paired commercial run below.
         from enterprisesim.commercial.order_models import OrderRun
 
@@ -411,6 +469,8 @@ def schedule_production(
         input_fact = [
             mrp.id, mrp.input_hash, revision.digest, config_hash, policy, as_of, horizon,
             sorted(overrides.model_dump(mode="json").items()),
+            None if execution_run is None else execution_run.id,
+            None if capacity_snapshot is None else capacity_snapshot["fingerprint"],
         ]
         input_hash = hashlib.sha256(_json(input_fact).encode("utf-8")).hexdigest()
         if existing is not None:
@@ -419,6 +479,7 @@ def schedule_production(
             return schedule_report(session, name)
         run = SchedulingRun(
             name=name, company_id=company.id, mrp_run_id=mrp.id,
+            execution_run_id=None if execution_run is None else execution_run.id,
             company_simulation_run_id=company_run.id, credit_run_id=mrp.credit_run_id,
             inventory_run_id=mrp.inventory_run_id,
             procurement_run_id=mrp.procurement_run_id,
@@ -428,6 +489,15 @@ def schedule_production(
             config_json=_json({"config": json.loads(config_json),
                                "overrides": overrides.model_dump(mode="json")}),
             input_hash=input_hash,
+            capacity_snapshot_as_of=(
+                None if capacity_snapshot is None else as_of
+            ),
+            capacity_snapshot_json=(
+                None if capacity_snapshot is None else _json(capacity_snapshot)
+            ),
+            capacity_snapshot_hash=(
+                None if capacity_snapshot is None else capacity_snapshot["fingerprint"]
+            ),
         )
         session.add(run)
         session.flush()
@@ -606,6 +676,7 @@ def schedule_production(
 
         machine_periods, labour_periods = _periods(
             session, run, company, config, overrides, design_snapshot,
+            capacity_snapshot,
         )
         if policy == "earliest_due_date":
             candidate_batches.sort(key=lambda row: (
@@ -827,6 +898,217 @@ def validate_schedule(session: Session, schedule_run_id: int) -> dict[str, objec
     capacity = session.scalars(select(ScheduleCapacityPeriod).where(
         ScheduleCapacityPeriod.schedule_run_id == schedule_run_id
     )).all()
+    carried_machine: dict[tuple[int, datetime], Decimal] = defaultdict(Decimal)
+    carried_labour: dict[tuple[int, datetime], Decimal] = defaultdict(Decimal)
+    if run.execution_run_id is not None:
+        if (
+            run.capacity_snapshot_as_of is None
+            or run.capacity_snapshot_as_of != run.as_of_date
+            or run.capacity_snapshot_json is None
+            or run.capacity_snapshot_hash is None
+        ):
+            report(
+                "missing_carried_forward_commitments", "schedule_run", run.id,
+                "revision-aware schedule is missing its dated capacity snapshot",
+            )
+        else:
+            try:
+                saved_capacity = json.loads(run.capacity_snapshot_json)
+                fingerprint_body = {
+                    key: value for key, value in saved_capacity.items()
+                    if key != "fingerprint"
+                }
+                saved_fingerprint = hashlib.sha256(
+                    _json(fingerprint_body).encode("utf-8")
+                ).hexdigest()
+                if (
+                    saved_fingerprint != saved_capacity.get("fingerprint")
+                    or saved_fingerprint != run.capacity_snapshot_hash
+                    or saved_capacity.get("execution_run_id") != run.execution_run_id
+                    or saved_capacity.get("inventory_run_id") != run.inventory_run_id
+                    or saved_capacity.get("effective_date") != run.capacity_snapshot_as_of.isoformat()
+                ):
+                    report(
+                        "stale_capacity_snapshot", "schedule_run", run.id,
+                        "capacity snapshot fingerprint, execution lineage, or effective date is invalid",
+                    )
+
+                persisted_keys: dict[tuple[object, ...], dict[str, object]] = {}
+                for row in saved_capacity.get("commitments", []):
+                    key = (
+                        row.get("production_order_id"),
+                        row.get("production_order_operation_id"),
+                        row.get("segment_sequence"),
+                        row.get("start_at"),
+                        row.get("end_at"),
+                        row.get("machine_load_hours"),
+                        row.get("labour_load_hours"),
+                    )
+                    if key in persisted_keys:
+                        report(
+                            "duplicate_capacity_allocations", "capacity_snapshot",
+                            str(key), "capacity snapshot repeats a released operation segment",
+                        )
+                    persisted_keys[key] = row
+
+                execution_orders = session.scalars(select(ProductionOrder).where(
+                    ProductionOrder.execution_run_id == run.execution_run_id,
+                    ProductionOrder.created_date <= run.capacity_snapshot_as_of,
+                ).order_by(ProductionOrder.id)).all()
+                order_ids = [order.id for order in execution_orders]
+                events_by_order: dict[int, list[ProductionOrderEvent]] = defaultdict(list)
+                if order_ids:
+                    for event in session.scalars(select(ProductionOrderEvent).where(
+                        ProductionOrderEvent.production_order_id.in_(order_ids),
+                        ProductionOrderEvent.event_date <= run.capacity_snapshot_as_of,
+                    ).order_by(
+                        ProductionOrderEvent.event_date,
+                        ProductionOrderEvent.sequence,
+                        ProductionOrderEvent.id,
+                    )):
+                        events_by_order[event.production_order_id].append(event)
+
+                reconstructed_keys: dict[tuple[object, ...], bool] = {}
+                reconstructed_periods: dict[
+                    tuple[int, int, datetime], dict[str, Decimal]
+                ] = defaultdict(lambda: {"machine": ZERO, "labour": ZERO})
+                for order in execution_orders:
+                    order_events = events_by_order.get(order.id, [])
+                    if not any(event.status == "released" for event in order_events):
+                        continue
+                    if order_events[-1].status not in {"released", "cancelled"}:
+                        continue
+                    cancelled_events = [
+                        event for event in order_events if event.status == "cancelled"
+                    ]
+                    cancelled_at = cancelled_events[-1].event_date if cancelled_events else None
+                    source_batch = session.get(ScheduleBatch, order.schedule_batch_id)
+                    if source_batch is None:
+                        report(
+                            "missing_carried_forward_commitments", "production_order",
+                            order.reference, "released order source schedule batch is missing",
+                        )
+                        continue
+                    scheduled_operations = session.scalars(select(ScheduleOperation).where(
+                        ScheduleOperation.schedule_batch_id == source_batch.id,
+                    ).order_by(ScheduleOperation.sequence)).all()
+                    production_operations = session.scalars(
+                        select(ProductionOrderOperation).where(
+                            ProductionOrderOperation.production_order_id == order.id,
+                        ).order_by(ProductionOrderOperation.sequence)
+                    ).all()
+                    scheduled_by_sequence = {
+                        operation.sequence: operation for operation in scheduled_operations
+                    }
+                    for production_operation in production_operations:
+                        scheduled_operation = scheduled_by_sequence.get(
+                            production_operation.sequence
+                        )
+                        if scheduled_operation is None or (
+                            scheduled_operation.operation_code != production_operation.operation_code
+                            or scheduled_operation.work_centre_id != production_operation.work_centre_id
+                            or scheduled_operation.setup_hours != production_operation.setup_hours
+                            or scheduled_operation.machine_hours != production_operation.machine_hours
+                            or scheduled_operation.labour_hours != production_operation.labour_hours
+                            or scheduled_operation.start_at != production_operation.planned_start_at
+                            or scheduled_operation.end_at != production_operation.planned_completion_at
+                        ):
+                            report(
+                                "missing_carried_forward_commitments", "production_order_operation",
+                                production_operation.id,
+                                "released operation no longer matches its frozen source schedule",
+                            )
+                            continue
+                        if production_operation.outsourced:
+                            continue
+                        centre = session.get(WorkCentre, production_operation.work_centre_id)
+                        if centre is None or centre.facility_id != order.facility_id:
+                            report(
+                                "invalid_resource_identity", "production_order_operation",
+                                production_operation.id,
+                                "released operation references a missing or cross-facility work centre",
+                            )
+                            continue
+                        segments = session.scalars(select(ScheduleOperationSegment).where(
+                            ScheduleOperationSegment.operation_id == scheduled_operation.id,
+                        ).order_by(ScheduleOperationSegment.sequence)).all()
+                        for segment in segments:
+                            if cancelled_at is not None and segment.start_at.date() >= cancelled_at:
+                                continue
+                            elapsed = segment.end_at.date() < run.capacity_snapshot_as_of
+                            key = (
+                                order.id,
+                                production_operation.id,
+                                segment.sequence,
+                                segment.start_at.isoformat(),
+                                segment.end_at.isoformat(),
+                                str(segment.machine_load_hours),
+                                str(segment.labour_load_hours),
+                            )
+                            reconstructed_keys[key] = elapsed
+                            slot = segment.start_at.replace(minute=0, second=0, microsecond=0)
+                            period_key = (order.facility_id, centre.id, slot)
+                            reconstructed_periods[period_key]["machine"] += segment.machine_load_hours
+                            reconstructed_periods[period_key]["labour"] += segment.labour_load_hours
+                            if slot >= datetime.combine(run.as_of_date, time.min):
+                                carried_machine[(centre.id, slot)] += segment.machine_load_hours
+                                carried_labour[(order.facility_id, slot)] += segment.labour_load_hours
+
+                missing_keys = set(reconstructed_keys) - set(persisted_keys)
+                extra_keys = set(persisted_keys) - set(reconstructed_keys)
+                if missing_keys:
+                    report(
+                        "missing_carried_forward_commitments", "schedule_run", run.id,
+                        f"capacity snapshot omits {len(missing_keys)} released operation segments",
+                    )
+                if extra_keys:
+                    report(
+                        "incorrect_cancelled_commitment_treatment", "schedule_run", run.id,
+                        f"capacity snapshot retains {len(extra_keys)} inactive or invalid segments",
+                    )
+                for key in set(reconstructed_keys) & set(persisted_keys):
+                    saved_row = persisted_keys[key]
+                    expected_elapsed = reconstructed_keys[key]
+                    if saved_row.get("unresolved_elapsed_commitment") is not expected_elapsed:
+                        report(
+                            "incorrect_elapsed_commitment_treatment", "capacity_snapshot",
+                            str(key), "elapsed released operation is not identified as unresolved",
+                        )
+
+                saved_periods = {
+                    (
+                        row.get("facility_id"),
+                        row.get("work_centre_id"),
+                        row.get("period_start"),
+                    ): row for row in saved_capacity.get("period_totals", [])
+                }
+                expected_period_keys = {
+                    (facility_id, work_centre_id, slot.isoformat())
+                    for facility_id, work_centre_id, slot in reconstructed_periods
+                }
+                if set(saved_periods) != expected_period_keys:
+                    report(
+                        "stale_capacity_snapshot", "schedule_run", run.id,
+                        "capacity snapshot contains missing or extraneous period totals",
+                    )
+                for (facility_id, work_centre_id, slot), values in reconstructed_periods.items():
+                    saved_row = saved_periods.get((
+                        facility_id, work_centre_id, slot.isoformat(),
+                    ))
+                    if saved_row is None or (
+                        D(saved_row.get("machine_load_hours", "0")) != values["machine"]
+                        or D(saved_row.get("labour_load_hours", "0")) != values["labour"]
+                    ):
+                        report(
+                            "stale_capacity_snapshot", "capacity_snapshot",
+                            slot.isoformat(), "persisted capacity period totals differ from released operations",
+                        )
+            except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                report(
+                    "stale_capacity_snapshot", "schedule_run", run.id,
+                    f"capacity snapshot cannot be independently reconstructed: {exc}",
+                )
+
     machine_capacity = {
         (row.work_centre_id, row.period_start): row for row in capacity
         if row.resource_type == "machine"
@@ -835,6 +1117,20 @@ def validate_schedule(session: Session, schedule_run_id: int) -> dict[str, objec
         (row.facility_id, row.period_start): row for row in capacity
         if row.resource_type == "labour"
     }
+    for (work_centre_id, period_start), machine_load in carried_machine.items():
+        if machine_load > 0 and (work_centre_id, period_start) not in machine_capacity:
+            report(
+                "carried_commitment_calendar_missing", "capacity_period",
+                f"{work_centre_id}:{period_start.isoformat()}",
+                "carried machine commitment has no matching capacity calendar slot",
+            )
+    for (facility_id, period_start), labour_load in carried_labour.items():
+        if labour_load > 0 and (facility_id, period_start) not in labour_capacity:
+            report(
+                "carried_commitment_calendar_missing", "capacity_period",
+                f"{facility_id}:{period_start.isoformat()}",
+                "carried labour commitment has no matching capacity calendar slot",
+            )
     operations = session.scalars(select(ScheduleOperation).where(
         ScheduleOperation.schedule_run_id == schedule_run_id
     ).order_by(ScheduleOperation.schedule_batch_id, ScheduleOperation.sequence)).all()
@@ -1292,19 +1588,38 @@ def validate_schedule(session: Session, schedule_run_id: int) -> dict[str, objec
                 report("processing_duration_mismatch", "operation", operation.id,
                        "processing segment hours do not reconcile to processing workload")
     for period in capacity:
-        if period.allocated_hours > period.practical_capacity_hours:
-            report("persisted_period_over_capacity", "capacity_period", period.id,
-                   "persisted period allocation exceeds practical capacity")
         key = (period.work_centre_id, period.period_start) if period.resource_type == "machine" \
             else (period.facility_id, period.period_start)
         used = machine_usage.get(key, ZERO) if period.resource_type == "machine" \
             else labour_usage.get(key, ZERO)
+        expected_committed = carried_machine.get(key, ZERO) if period.resource_type == "machine" \
+            else carried_labour.get(key, ZERO)
+        if abs(period.committed_hours - expected_committed) > D("0.00001"):
+            report(
+                "stale_capacity_snapshot", "capacity_period", period.id,
+                f"stored carried commitment {period.committed_hours} differs from independent reconstruction "
+                f"{expected_committed}",
+            )
         if abs(period.allocated_hours - used) > D("0.00001"):
             report("capacity_segment_reconciliation_mismatch", "capacity_period", period.id,
                    f"stored allocation {period.allocated_hours} differs from segment loads {used}")
-        if used > period.practical_capacity_hours:
+        occupied = used + expected_committed
+        if occupied > period.practical_capacity_hours:
+            if period.resource_type == "machine":
+                report(
+                    "machine_overlap", "capacity_period", period.id,
+                    f"carried plus new machine load {occupied} exceeds practical capacity "
+                    f"{period.practical_capacity_hours}",
+                )
+            else:
+                report(
+                    "labour_overallocation", "capacity_period", period.id,
+                    f"carried plus new labour load {occupied} exceeds practical capacity "
+                    f"{period.practical_capacity_hours}",
+                )
             report("resource_capacity_exceeded", "capacity_period", period.id,
-                   f"segment load {used} exceeds practical capacity {period.practical_capacity_hours}")
+                   f"combined segment load {occupied} exceeds practical capacity "
+                   f"{period.practical_capacity_hours}")
     for operation in operations:
         predecessor = by_id.get(operation.predecessor_operation_id)
         if predecessor is not None and predecessor.schedule_batch_id != operation.schedule_batch_id:
@@ -1400,6 +1715,7 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
         totals = capacity_rollups.setdefault(key, {
             "theoretical": ZERO, "maintenance": ZERO, "downtime": ZERO,
             "scheduled": ZERO, "practical": ZERO, "allocated": ZERO,
+            "committed": ZERO,
         })
         totals["theoretical"] += period.theoretical_capacity_hours
         totals["maintenance"] += period.maintenance_hours
@@ -1407,6 +1723,7 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
         totals["scheduled"] += period.scheduled_capacity_hours
         totals["practical"] += period.practical_capacity_hours
         totals["allocated"] += period.allocated_hours
+        totals["committed"] += period.committed_hours
     for key, workload in segment_workload.items():
         totals = capacity_rollups.get(key)
         if totals is not None:
@@ -1428,12 +1745,17 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
             "downtime_hours": str(totals["downtime"]),
             "scheduled_capacity_hours": str(totals["scheduled"]),
             "practical_available_hours": str(denominator),
+            "gross_practical_capacity_hours": str(denominator),
+            "carried_forward_committed_hours": str(totals["committed"]),
+            "newly_scheduled_hours": str(totals["allocated"]),
             "scheduled_hours": str(totals["allocated"]),
             "scheduled_setup_hours": str(totals.get("setup", ZERO)),
             "scheduled_processing_hours": str(totals.get("processing", ZERO)),
-            "remaining_hours": str(denominator - totals["allocated"]),
+            "remaining_hours": str(denominator - totals["committed"] - totals["allocated"]),
             "utilization_percent": str(
-                ZERO if denominator == 0 else _six(totals["allocated"] / denominator * D(100))
+                ZERO if denominator == 0 else _six(
+                    (totals["committed"] + totals["allocated"]) / denominator * D(100)
+                )
             ),
         }
     capacity_by_resource_period = [
@@ -1446,6 +1768,7 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
         totals = facility_rollups.setdefault(key, {
             "theoretical": ZERO, "maintenance": ZERO, "downtime": ZERO,
             "scheduled": ZERO, "practical": ZERO, "allocated": ZERO,
+            "committed": ZERO,
         })
         totals["theoretical"] += period.theoretical_capacity_hours
         totals["maintenance"] += period.maintenance_hours
@@ -1453,6 +1776,7 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
         totals["scheduled"] += period.scheduled_capacity_hours
         totals["practical"] += period.practical_capacity_hours
         totals["allocated"] += period.allocated_hours
+        totals["committed"] += period.committed_hours
     for (resource_type, dimension_id, month, _), workload in segment_workload.items():
         totals = facility_rollups.get((resource_type, dimension_id, month))
         if totals is not None:
@@ -1466,13 +1790,21 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
         "downtime_hours": str(values["downtime"]),
         "scheduled_capacity_hours": str(values["scheduled"]),
         "practical_available_hours": str(values["practical"]),
+        "gross_practical_capacity_hours": str(values["practical"]),
+        "carried_forward_committed_hours": str(values["committed"]),
+        "newly_scheduled_hours": str(values["allocated"]),
         "scheduled_hours": str(values["allocated"]),
         "scheduled_setup_hours": str(values.get("setup", ZERO)),
         "scheduled_processing_hours": str(values.get("processing", ZERO)),
-        "remaining_hours": str(values["practical"] - values["allocated"]),
+        "remaining_hours": str(
+            values["practical"] - values["committed"] - values["allocated"]
+        ),
         "utilization_percent": str(
             ZERO if values["practical"] == 0
-            else _six(values["allocated"] / values["practical"] * D(100))
+            else _six(
+                (values["committed"] + values["allocated"])
+                / values["practical"] * D(100)
+            )
         ),
     } for key, values in sorted(facility_rollups.items())]
     work_centre_capacity = [
@@ -1484,6 +1816,7 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
         totals = capacity_by_month.setdefault(key, {
             "theoretical": ZERO, "maintenance": ZERO, "downtime": ZERO,
             "scheduled": ZERO, "practical": ZERO, "allocated": ZERO,
+            "committed": ZERO,
         })
         totals["theoretical"] += row.theoretical_capacity_hours
         totals["maintenance"] += row.maintenance_hours
@@ -1491,6 +1824,7 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
         totals["scheduled"] += row.scheduled_capacity_hours
         totals["practical"] += row.practical_capacity_hours
         totals["allocated"] += row.allocated_hours
+        totals["committed"] += row.committed_hours
     for (resource_type, _, month, _), workload in segment_workload.items():
         totals = capacity_by_month.get((resource_type, month))
         if totals is not None:
@@ -1503,13 +1837,21 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
         "downtime_hours": str(values["downtime"]),
         "scheduled_capacity_hours": str(values["scheduled"]),
         "practical_available_hours": str(values["practical"]),
+        "gross_practical_capacity_hours": str(values["practical"]),
+        "carried_forward_committed_hours": str(values["committed"]),
+        "newly_scheduled_hours": str(values["allocated"]),
         "scheduled_hours": str(values["allocated"]),
         "scheduled_setup_hours": str(values.get("setup", ZERO)),
         "scheduled_processing_hours": str(values.get("processing", ZERO)),
-        "remaining_hours": str(values["practical"] - values["allocated"]),
+        "remaining_hours": str(
+            values["practical"] - values["committed"] - values["allocated"]
+        ),
         "utilization_percent": str(
             ZERO if values["practical"] == 0
-            else _six(values["allocated"] / values["practical"] * D(100))
+            else _six(
+                (values["committed"] + values["allocated"])
+                / values["practical"] * D(100)
+            )
         ),
     } for key, values in sorted(capacity_by_month.items())]
 
@@ -1691,15 +2033,16 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
         if period.resource_type != "machine" or period.work_centre_id is None:
             continue
         totals = machine_by_centre.setdefault(period.work_centre_id, {
-            "practical": ZERO, "allocated": ZERO,
+            "practical": ZERO, "allocated": ZERO, "committed": ZERO,
         })
         totals["practical"] += period.practical_capacity_hours
         totals["allocated"] += period.allocated_hours
+        totals["committed"] += period.committed_hours
     bottleneck = max(
         machine_by_centre.items(),
         key=lambda item: (
             ZERO if item[1]["practical"] == 0
-            else item[1]["allocated"] / item[1]["practical"]
+            else (item[1]["allocated"] + item[1]["committed"]) / item[1]["practical"]
         ),
         default=None,
     )
@@ -1738,13 +2081,31 @@ def schedule_report(session: Session, name: str) -> dict[str, object]:
                 "allocated_hours": str(allocated := sum(
                     (row.allocated_hours for row in capacities if row.resource_type == resource), ZERO
                 )),
+                "carried_forward_committed_hours": str(committed := sum(
+                    (row.committed_hours for row in capacities if row.resource_type == resource), ZERO
+                )),
+                "occupied_hours": str(allocated + committed),
                 "practical_capacity_hours": str(capacity := sum(
                     (row.practical_capacity_hours for row in capacities if row.resource_type == resource), ZERO
                 )),
                 "utilization_percent": str(
-                    ZERO if capacity == 0 else _six(allocated / capacity * D(100))
+                    ZERO if capacity == 0 else _six((allocated + committed) / capacity * D(100))
                 ),
             } for resource in ("machine", "labour")
+        },
+        "capacity_snapshot": {
+            "execution_run_id": run.execution_run_id,
+            "as_of": (
+                None if run.capacity_snapshot_as_of is None
+                else run.capacity_snapshot_as_of.isoformat()
+            ),
+            "fingerprint": run.capacity_snapshot_hash,
+            "unresolved_elapsed_commitments": (
+                [] if run.capacity_snapshot_json is None
+                else json.loads(run.capacity_snapshot_json).get(
+                    "unresolved_elapsed_commitments", [],
+                )
+            ),
         },
         "capacity_by_facility_month": facility_capacity,
         "capacity_by_work_centre_month": work_centre_capacity,

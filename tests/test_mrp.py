@@ -574,15 +574,17 @@ def test_independent_schedule_validator_detects_persisted_corruption(mrp_ready):
         assert machine_period is not None and labour_period is not None
         machine_practical = machine_period.practical_capacity_hours
         machine_period.practical_capacity_hours = machine_period.allocated_hours - Decimal(".01")
-        assert "resource_capacity_exceeded" in {
+        machine_violations = {
             item["code"] for item in validate_schedule(session, run.id)["violations"]
         }
+        assert {"machine_overlap", "resource_capacity_exceeded"} <= machine_violations
         machine_period.practical_capacity_hours = machine_practical
         labour_practical = labour_period.practical_capacity_hours
         labour_period.practical_capacity_hours = labour_period.allocated_hours - Decimal(".01")
-        assert "resource_capacity_exceeded" in {
+        labour_violations = {
             item["code"] for item in validate_schedule(session, run.id)["violations"]
         }
+        assert {"labour_overallocation", "resource_capacity_exceeded"} <= labour_violations
         labour_period.practical_capacity_hours = labour_practical
 
         operation = session.scalar(select(ScheduleOperation).where(

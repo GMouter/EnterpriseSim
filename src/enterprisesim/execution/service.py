@@ -12,6 +12,8 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from enterprisesim.execution.capacity import capacity_commitment_snapshot
+
 from enterprisesim.commercial.credit_models import CreditDecision, CreditManualOverride, CreditRun
 from enterprisesim.commercial.demand_models import CompanySimulationRun
 from enterprisesim.commercial.event_models import CustomerStateProjection
@@ -165,6 +167,7 @@ def _revision_input_hash(
     schedule: SchedulingRun,
     effective_date: date,
     commitment_snapshot: dict[str, object],
+    capacity_snapshot_hash: str,
 ) -> str:
     return _sha({
         "execution_run_id": execution_run_id,
@@ -176,6 +179,7 @@ def _revision_input_hash(
         "schedule_input_hash": schedule.input_hash,
         "effective_date": effective_date,
         "commitment_snapshot": commitment_snapshot,
+        "capacity_snapshot_hash": capacity_snapshot_hash,
     })
 
 
@@ -243,6 +247,25 @@ def _revision_source_facts(
     current_snapshot = production_commitments(session, run.name, effective_date)
     if saved_snapshot != current_snapshot:
         raise ValueError("revision MRP commitment snapshot is stale")
+    if (
+        schedule.execution_run_id != run.id
+        or schedule.capacity_snapshot_as_of != effective_date
+        or schedule.capacity_snapshot_json is None
+        or schedule.capacity_snapshot_hash is None
+    ):
+        raise ValueError("revision schedule has no dated execution capacity snapshot")
+    try:
+        saved_capacity_snapshot = json.loads(schedule.capacity_snapshot_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError("revision schedule capacity snapshot is invalid JSON") from exc
+    current_capacity_snapshot = capacity_commitment_snapshot(
+        session, run.name, effective_date,
+    )
+    if (
+        saved_capacity_snapshot != current_capacity_snapshot
+        or schedule.capacity_snapshot_hash != current_capacity_snapshot["fingerprint"]
+    ):
+        raise ValueError("revision schedule capacity snapshot is stale")
     validation = validate_schedule(session, schedule.id)
     if not validation["valid"]:
         raise ValueError("revision source schedule has persisted validation violations")
@@ -250,6 +273,7 @@ def _revision_source_facts(
         "mrp": mrp,
         "schedule": schedule,
         "commitment_snapshot": current_snapshot,
+        "capacity_snapshot_hash": current_capacity_snapshot["fingerprint"],
     }
 
 
@@ -659,7 +683,7 @@ def create_execution_plan_revision(
         revision_number = len(revisions) + 1
         input_hash = _revision_input_hash(
             run.id, revision_number, previous.id, mrp, schedule, effective_date,
-            source["commitment_snapshot"],
+            source["commitment_snapshot"], source["capacity_snapshot_hash"],
         )
         revision = ExecutionPlanRevision(
             execution_run_id=run.id,
@@ -707,7 +731,8 @@ def create_execution_plan_revision(
             "input_hash": input_hash,
             "superseded_unreleased_orders": superseded_count,
             "additional_releases_authorized": False,
-            "capacity_continuity": "not_implemented",
+            "capacity_continuity": "hourly_machine_and_labour_loads_enforced",
+            "machine_identity_granularity": "work_centre_only",
         }
 
 
@@ -896,7 +921,7 @@ def generate_production_orders(session: Session, execution_run_name: str) -> dic
                 ),
                 reason_code=(
                     "production_order_created" if plan_revision.revision_number == 1
-                    else "capacity_continuity_not_implemented"
+                    else "later_revision_release_safety_gate"
                 ),
                 source="schedule_snapshot",
                 detail_json=_json({
@@ -1798,6 +1823,7 @@ def validate_production_execution(
                         run.id, plan.revision_number, plan.predecessor_revision_id,
                         source_mrp, source_schedule, plan.effective_date,
                         source_facts["commitment_snapshot"],
+                        source_facts["capacity_snapshot_hash"],
                     )
                     if plan.input_hash != expected_hash:
                         issue("revision_input_hash_mismatch",

@@ -1,6 +1,6 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from threading import Barrier
 
@@ -16,6 +16,8 @@ from enterprisesim.execution.models import (
     ProductionMaterialRequirement, ProductionMaterialReservation, ProductionOrder,
     ProductionOrderEvent, ProductionOrderPegging,
 )
+from enterprisesim.execution.capacity import capacity_commitment_snapshot
+from enterprisesim.execution.commitments import production_commitments
 from enterprisesim.execution.service import (
     cancel_released_production_order, create_execution_plan_revision, create_execution_run,
     generate_production_orders, production_execution_report, release_production_orders,
@@ -27,9 +29,14 @@ from enterprisesim.inventory.models import (
 )
 from enterprisesim.inventory.reports import inventory_snapshot
 from enterprisesim.inventory.service import OPENING_RUN_KEY, receive_inventory
-from enterprisesim.mrp.models import MRPCommitmentSnapshot
+from enterprisesim.mrp.models import MRPCommitmentSnapshot, MRPRun
 from enterprisesim.mrp.service import plan_mrp
-from enterprisesim.scheduling.service import schedule_production
+from enterprisesim.scheduling.models import ScheduleCapacityPeriod, SchedulingRun
+from enterprisesim.scheduling.service import (
+    schedule_production,
+    schedule_report,
+    validate_schedule,
+)
 from test_mrp import AS_OF, HORIZON, _plan, mrp_ready, mrp_reference
 
 
@@ -228,14 +235,15 @@ def test_initial_revision_and_populated_migration_preserve_orders_and_reservatio
             generate_production_orders(session, "revision-execution")
 
 
-def _plan_revision_source(session, run_name, effective_date):
+def _plan_revision_source(session, run_name, effective_date, revision_number=2):
     plan_mrp(
-        session, f"{run_name}-mrp-2", "mrp-orders", "mrp-credit", "mrp-release-stock",
+        session, f"{run_name}-mrp-{revision_number}", "mrp-orders", "mrp-credit", "mrp-release-stock",
         effective_date, REVISION_HORIZON, execution_run_name=run_name,
     )
     schedule_production(
-        session, f"{run_name}-schedule-2", f"{run_name}-mrp-2",
-        effective_date, REVISION_HORIZON,
+        session, f"{run_name}-schedule-{revision_number}",
+        f"{run_name}-mrp-{revision_number}",
+        effective_date, REVISION_HORIZON, execution_run_name=run_name,
     )
 
 
@@ -292,6 +300,61 @@ def test_dated_revision_preserves_release_history_and_blocks_new_releases(mrp_re
         )
         session.commit()
         _plan_revision_source(session, "dated-revision-execution", REVISION_EFFECTIVE)
+        baseline_schedule = schedule_production(
+            session, "dated-revision-baseline",
+            "dated-revision-execution-mrp-2",
+            REVISION_EFFECTIVE, REVISION_HORIZON,
+        )
+        revision_schedule = session.scalar(select(SchedulingRun).where(
+            SchedulingRun.name == "dated-revision-execution-schedule-2",
+        ))
+        assert revision_schedule is not None
+        assert validate_schedule(session, revision_schedule.id)["valid"]
+        capacity_snapshot = capacity_commitment_snapshot(
+            session, "dated-revision-execution", REVISION_EFFECTIVE,
+        )
+        assert any(
+            row["production_order_reference"] == released_reference
+            for row in capacity_snapshot["commitments"]
+        )
+        assert all(
+            row["production_order_reference"] == released_reference
+            for row in capacity_snapshot["commitments"]
+        )
+        assert revision_schedule.capacity_snapshot_hash == capacity_snapshot["fingerprint"]
+        capacity_report = schedule_report(session, revision_schedule.name)
+        baseline_report = schedule_report(session, "dated-revision-baseline")
+        assert capacity_report["capacity_snapshot"]["fingerprint"] == capacity_snapshot["fingerprint"]
+        assert all(
+            Decimal(row["carried_forward_committed_hours"]) == 0
+            for row in baseline_report["capacity_by_work_centre_month"]
+        )
+        assert any(
+            Decimal(row["carried_forward_committed_hours"]) > 0
+            for row in capacity_report["capacity_by_work_centre_month"]
+        )
+        assert Decimal(
+            capacity_report["capacity_utilisation"]["machine"][
+                "carried_forward_committed_hours"
+            ]
+        ) > 0
+        assert Decimal(
+            capacity_report["capacity_utilisation"]["labour"][
+                "carried_forward_committed_hours"
+            ]
+        ) > 0
+        revised_periods = session.scalars(select(ScheduleCapacityPeriod).where(
+            ScheduleCapacityPeriod.schedule_run_id == revision_schedule.id,
+        )).all()
+        assert any(period.committed_hours > 0 for period in revised_periods)
+        assert all(
+            period.committed_hours + period.allocated_hours
+            <= period.practical_capacity_hours
+            for period in revised_periods
+        )
+        assert Decimal(baseline_schedule["scheduled_good_output"]) >= Decimal(
+            capacity_report["scheduled_good_output"]
+        )
         snapshots = session.scalars(select(MRPCommitmentSnapshot)).all()
         assert len(snapshots) == 1
         assert snapshots[0].execution_run_id == run.id
@@ -318,7 +381,8 @@ def test_dated_revision_preserves_release_history_and_blocks_new_releases(mrp_re
         assert result["revision_number"] == 2
         assert result["superseded_unreleased_orders"] > 0
         assert result["additional_releases_authorized"] is False
-        assert result["capacity_continuity"] == "not_implemented"
+        assert result["capacity_continuity"] == "hourly_machine_and_labour_loads_enforced"
+        assert result["machine_identity_granularity"] == "work_centre_only"
         session.commit()
         generated = generate_production_orders(session, "dated-revision-execution")
         assert generated["revision_number"] == 2
@@ -411,9 +475,128 @@ def test_dated_revision_preserves_release_history_and_blocks_new_releases(mrp_re
             session, OPENING_RUN_KEY, date(2021, 1, 1),
         ) == opening_snapshot_before
     with mrp_ready.connect() as connection:
-        with pytest.raises(RuntimeError, match="cannot downgrade while execution plan revisions"):
+        with pytest.raises(RuntimeError, match="cannot downgrade while revision-aware capacity schedules"):
             _migration(connection, "downgrade", "d82c19f7a350")
         connection.rollback()
+
+    with Session(mrp_ready) as session:
+        later_snapshot = capacity_commitment_snapshot(
+            session, "dated-revision-execution", REVISION_HORIZON,
+        )
+        future_dates = sorted({
+            date.fromisoformat(row["start_at"][:10])
+            for row in later_snapshot["commitments"]
+            if row["production_order_reference"] == released_reference
+            and date.fromisoformat(row["start_at"][:10]) > REVISION_EFFECTIVE
+        })
+        assert future_dates
+        earliest_completion = min(
+            date.fromisoformat(row["end_at"][:10])
+            for row in later_snapshot["commitments"]
+            if row["production_order_reference"] == released_reference
+        )
+        elapsed_as_of = earliest_completion + timedelta(days=1)
+        assert elapsed_as_of <= REVISION_HORIZON
+        elapsed_snapshot = capacity_commitment_snapshot(
+            session, "dated-revision-execution", elapsed_as_of,
+        )
+        assert any(
+            row["production_order_reference"] == released_reference
+            and row["unresolved_elapsed_commitment"]
+            for row in elapsed_snapshot["unresolved_elapsed_commitments"]
+        )
+        next_effective = future_dates[0]
+
+    with Session(mrp_ready) as session:
+        _plan_revision_source(
+            session, "dated-revision-execution", next_effective, revision_number=3,
+        )
+        session.commit()
+
+    with Session(mrp_ready) as session:
+        before_cancellation = capacity_commitment_snapshot(
+            session, "dated-revision-execution", next_effective,
+        )
+    before_order_segments = {
+        (
+            row["production_order_operation_id"], row["segment_sequence"],
+            row["start_at"], row["machine_load_hours"], row["labour_load_hours"],
+        )
+        for row in before_cancellation["commitments"]
+        if row["production_order_reference"] == released_reference
+        and date.fromisoformat(row["start_at"][:10]) >= next_effective
+    }
+    assert before_order_segments
+    with Session(mrp_ready) as session:
+        cancellation = cancel_released_production_order(
+            session, "dated-revision-execution", released_reference,
+            next_effective, "release future scheduled capacity",
+        )
+        assert cancellation["status"] == "cancelled"
+        session.commit()
+
+    with Session(mrp_ready) as session:
+        after_cancellation = capacity_commitment_snapshot(
+            session, "dated-revision-execution", next_effective,
+        )
+        after_order_segments = {
+            (
+                row["production_order_operation_id"], row["segment_sequence"],
+                row["start_at"], row["machine_load_hours"], row["labour_load_hours"],
+            )
+            for row in after_cancellation["commitments"]
+            if row["production_order_reference"] == released_reference
+            and date.fromisoformat(row["start_at"][:10]) >= next_effective
+        }
+        assert before_order_segments.isdisjoint(after_order_segments)
+        mrp_snapshot = session.scalar(select(MRPCommitmentSnapshot).join(
+            MRPRun, MRPRun.id == MRPCommitmentSnapshot.mrp_run_id,
+        ).where(MRPRun.name == "dated-revision-execution-mrp-3"))
+        assert mrp_snapshot is not None
+        mrp_snapshot.snapshot_json = json.dumps(
+            production_commitments(
+                session, "dated-revision-execution", next_effective,
+            ),
+            sort_keys=True, separators=(",", ":"),
+        )
+        session.commit()
+        with pytest.raises(ValueError, match="capacity snapshot is stale"):
+            create_execution_plan_revision(
+                session, "dated-revision-execution",
+                "dated-revision-execution-mrp-3",
+                "dated-revision-execution-schedule-3",
+                next_effective,
+            )
+
+    with Session(mrp_ready) as session:
+        schedule_production(
+            session, "dated-revision-execution-schedule-3-after-cancellation",
+            "dated-revision-execution-mrp-3", next_effective, REVISION_HORIZON,
+            execution_run_name="dated-revision-execution",
+        )
+        session.commit()
+        result = create_execution_plan_revision(
+            session, "dated-revision-execution",
+            "dated-revision-execution-mrp-3",
+            "dated-revision-execution-schedule-3-after-cancellation",
+            next_effective,
+        )
+        assert result["revision_number"] == 3
+        assert result["additional_releases_authorized"] is False
+        generation = generate_production_orders(
+            session, "dated-revision-execution",
+        )
+        assert generation["revision_number"] == 3
+        assert generation["production_orders_created"] > 0
+        execution_validation = validate_production_execution(
+            session, "dated-revision-execution", next_effective,
+        )
+        assert execution_validation["valid"], execution_validation["violations"]
+        historical = production_execution_report(
+            session, "dated-revision-execution", REVISION_EFFECTIVE,
+        )
+        assert historical["active_revision_number"] == 2
+        session.commit()
 
 
 def test_revision_activation_serializes_with_released_order_cancellation(mrp_ready):

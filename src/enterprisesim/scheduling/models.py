@@ -14,6 +14,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -33,6 +34,13 @@ class SchedulingRun(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(100), unique=True)
     company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"))
+    execution_run_id: Mapped[int | None] = mapped_column(
+        ForeignKey(
+            "manufacturing_execution_runs.id",
+            name="fk_schedule_run_execution_run",
+        ),
+        nullable=True,
+    )
     mrp_run_id: Mapped[int] = mapped_column(ForeignKey("mrp_runs.id"))
     company_simulation_run_id: Mapped[int] = mapped_column(ForeignKey("company_simulation_runs.id"))
     credit_run_id: Mapped[int] = mapped_column(ForeignKey("credit_runs.id"))
@@ -46,6 +54,9 @@ class SchedulingRun(Base):
     config_hash: Mapped[str] = mapped_column(String(64))
     config_json: Mapped[str] = mapped_column(Text)
     input_hash: Mapped[str] = mapped_column(String(64))
+    capacity_snapshot_as_of: Mapped[date | None] = mapped_column(Date, nullable=True)
+    capacity_snapshot_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    capacity_snapshot_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="scheduled")
 
 
@@ -173,7 +184,7 @@ class ScheduleCapacityPeriod(Base):
             "period_end > period_start AND theoretical_capacity_hours >= 0 "
             "AND maintenance_hours >= 0 AND downtime_hours >= 0 "
             "AND scheduled_capacity_hours >= 0 AND practical_capacity_hours >= 0 "
-            "AND allocated_hours >= 0",
+            "AND allocated_hours >= 0 AND committed_hours >= 0",
             name="ck_schedule_capacity_values",
         ),
     )
@@ -191,4 +202,7 @@ class ScheduleCapacityPeriod(Base):
     scheduled_capacity_hours: Mapped[Decimal] = mapped_column(Numeric(18, 6))
     practical_capacity_hours: Mapped[Decimal] = mapped_column(Numeric(18, 6))
     allocated_hours: Mapped[Decimal] = mapped_column(Numeric(18, 6), default=Decimal(0))
+    committed_hours: Mapped[Decimal] = mapped_column(
+        Numeric(18, 6), default=Decimal(0), server_default=text("0"),
+    )
     downtime_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)

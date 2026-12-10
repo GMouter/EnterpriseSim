@@ -45,6 +45,20 @@ violations exist. If any operation in a batch cannot be placed inside the
 horizon, the batch remains unscheduled and its tentative capacity allocations
 are released. Other batches retain their own allocations.
 
+For schedules associated with an execution run, previously released
+production-order segments are projected into hourly work-centre machine and
+facility direct-labour periods before new batches are allocated. Carried
+commitments are deducted from practical capacity once; the manufacturing
+practical-utilization factor is not applied a second time. A dated cancellation
+frees that order's future slots from the cancellation date onward. Elapsed
+released segments remain occupied and are identified as unresolved rather than
+being treated as completed. The schedule stores the dated snapshot and
+fingerprint used for allocation, and revision activation checks it again.
+Reports distinguish gross practical, carried-forward, newly scheduled and
+remaining hours and expose deferred production and unresolved elapsed
+commitments. This is work-centre-level capacity: individual machine identities
+are not modeled.
+
 ## Material readiness and cost semantics
 
 Material status is derived from dated MRP material plans. `ready` means the
@@ -100,6 +114,7 @@ enterprisesim validate-scheduling-config
 enterprisesim schedule-production --run schedule-edd --mrp-run mrp-q1 --as-of 2026-03-31 --horizon 2026-06-30 --policy earliest_due_date
 enterprisesim schedule-production --run schedule-priority --mrp-run mrp-q1 --as-of 2026-03-31 --horizon 2026-06-30 --policy commercial_priority
 enterprisesim schedule-production --run schedule-bottleneck --mrp-run mrp-q1 --as-of 2026-03-31 --horizon 2026-06-30 --policy bottleneck_aware
+enterprisesim schedule-production --run schedule-revision-2 --mrp-run mrp-q1-revision-2 --as-of 2026-04-01 --horizon 2026-06-30 --execution-run execution-branch
 enterprisesim compare-production-schedules --runs schedule-edd schedule-priority schedule-bottleneck
 enterprisesim production-schedule-report --run schedule-edd
 enterprisesim validate-production-schedule --run schedule-edd
@@ -131,10 +146,13 @@ model machine-specific skills, operator calendars, shift handovers, sequence-
 dependent setup matrices, explicit maintenance calendars beyond configured
 downtime, partial-batch production, external supplier capacity, confirmed
 material reservations, work-in-process, rework, realized yields, or execution
-actuals. Labour is a facility pool. The legacy manufacturing maintenance
+actuals. Carried machine load is aggregated by work centre because no
+individual machine-asset identity exists. Labour is a facility pool. The
+legacy manufacturing maintenance
 fraction and configured practical utilization are synthetic planning
 assumptions. Calendar and resource assumptions need operational validation
-before schedules can authorize production.
+before schedules can authorize production. Revision 2+ release remains blocked
+pending Part 3 independent-validation and concurrency review.
 
 No continuous procurement, production, payment, or inventory history bridges
 the 2021 opening subledgers to 2026. Scheduling never treats the opening 2021

@@ -496,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
     schedule = sub.add_parser("schedule-production")
     schedule.add_argument("--run", required=True)
     schedule.add_argument("--mrp-run", required=True)
+    schedule.add_argument("--execution-run")
     schedule.add_argument("--as-of", type=date.fromisoformat, required=True)
     schedule.add_argument("--horizon", type=date.fromisoformat, required=True)
     schedule.add_argument("--policy", choices=[
@@ -652,6 +653,7 @@ def main(argv: list[str] | None = None) -> int:
                             policy=args.policy,
                             config=load_scheduling_config(args.scheduling_config),
                             overrides=overrides,
+                            execution_run_name=args.execution_run,
                         )
                     elif args.command == "production-schedule-report":
                         result = schedule_report(session, args.run)
