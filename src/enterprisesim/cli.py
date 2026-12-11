@@ -84,6 +84,13 @@ from enterprisesim.execution.evidence import (
     record_operation_execution_event,
     register_outsourced_processing_job,
 )
+from enterprisesim.execution.materials import (
+    issue_production_material,
+    manufacturing_material_reconciliation_report,
+    record_production_material_event,
+    reverse_production_material_event,
+    validate_manufacturing_materials,
+)
 from enterprisesim.execution.service import (
     cancel_released_production_order,
     create_execution_plan_revision,
@@ -641,6 +648,48 @@ def main(argv: list[str] | None = None) -> int:
     execution_evidence_report = sub.add_parser("production-operation-execution-report")
     execution_evidence_report.add_argument("--run", required=True)
     execution_evidence_report.add_argument("--as-of", type=datetime.fromisoformat, required=True)
+    material_issue = sub.add_parser("issue-production-material")
+    material_issue.add_argument("--run", required=True)
+    material_issue.add_argument("--order", required=True)
+    material_issue.add_argument("--requirement-sequence", type=int, required=True)
+    material_issue.add_argument("--quantity", type=Decimal, required=True)
+    material_issue.add_argument("--effective-at", type=datetime.fromisoformat, required=True)
+    material_issue.add_argument("--idempotency-key", required=True)
+    material_issue.add_argument("--source-reference")
+    material_issue.add_argument("--reason", required=True)
+    material_event = sub.add_parser("record-production-material-event")
+    material_event.add_argument("--run", required=True)
+    material_event.add_argument("--order", required=True)
+    material_event.add_argument("--issue-event-id", type=int, required=True)
+    material_event.add_argument("--event-type", choices=[
+        "consumed", "returned", "external_handoff", "external_return",
+        "external_consumed",
+    ], required=True)
+    material_event.add_argument("--quantity", type=Decimal, required=True)
+    material_event.add_argument("--effective-at", type=datetime.fromisoformat, required=True)
+    material_event.add_argument("--idempotency-key", required=True)
+    material_event.add_argument("--disposition", choices=[
+        "serviceable", "quarantined", "accepted", "rejected",
+    ])
+    material_event.add_argument("--outsourced-job-reference")
+    material_event.add_argument("--quarantine-location")
+    material_event.add_argument("--source-reference")
+    material_event.add_argument("--reason", required=True)
+    material_reversal = sub.add_parser("reverse-production-material-event")
+    material_reversal.add_argument("--run", required=True)
+    material_reversal.add_argument("--order", required=True)
+    material_reversal.add_argument("--material-event-id", type=int, required=True)
+    material_reversal.add_argument("--effective-at", type=datetime.fromisoformat, required=True)
+    material_reversal.add_argument("--idempotency-key", required=True)
+    material_reversal.add_argument("--source-reference")
+    material_reversal.add_argument("--reason", required=True)
+    material_report = sub.add_parser("production-material-reconciliation-report")
+    material_report.add_argument("--run", required=True)
+    material_report.add_argument("--as-of", type=date.fromisoformat, required=True)
+    material_report.add_argument("--order")
+    material_validation = sub.add_parser("validate-production-materials")
+    material_validation.add_argument("--run", required=True)
+    material_validation.add_argument("--as-of", type=date.fromisoformat, required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "init-db":
@@ -767,6 +816,11 @@ def main(argv: list[str] | None = None) -> int:
             "record-outsourced-processing-event",
             "record-operation-quality-disposition",
             "production-operation-execution-report",
+            "issue-production-material",
+            "record-production-material-event",
+            "reverse-production-material-event",
+            "production-material-reconciliation-report",
+            "validate-production-materials",
         }
         if args.command in execution_commands:
             engine = make_engine(args.database_url)
@@ -831,6 +885,41 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     elif args.command == "production-operation-execution-report":
                         result = production_operation_execution_report(
+                            session, args.run, args.as_of,
+                        )
+                    elif args.command == "issue-production-material":
+                        result = issue_production_material(
+                            session, args.run, args.order,
+                            args.requirement_sequence, args.quantity,
+                            args.effective_at, args.idempotency_key,
+                            source_reference=args.source_reference,
+                            reason=args.reason,
+                        )
+                    elif args.command == "record-production-material-event":
+                        result = record_production_material_event(
+                            session, args.run, args.order, args.issue_event_id,
+                            args.event_type, args.quantity, args.effective_at,
+                            args.idempotency_key,
+                            disposition=args.disposition,
+                            outsourced_job_reference=args.outsourced_job_reference,
+                            quarantine_location_code=args.quarantine_location,
+                            source_reference=args.source_reference,
+                            reason=args.reason,
+                        )
+                    elif args.command == "reverse-production-material-event":
+                        result = reverse_production_material_event(
+                            session, args.run, args.order,
+                            args.material_event_id, args.effective_at,
+                            args.idempotency_key, args.reason,
+                            source_reference=args.source_reference,
+                        )
+                    elif args.command == "production-material-reconciliation-report":
+                        result = manufacturing_material_reconciliation_report(
+                            session, args.run, args.as_of,
+                            order_reference=args.order,
+                        )
+                    elif args.command == "validate-production-materials":
+                        result = validate_manufacturing_materials(
                             session, args.run, args.as_of,
                         )
                     elif args.command in {

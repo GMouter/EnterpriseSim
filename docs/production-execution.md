@@ -497,12 +497,64 @@ on their actual dates and replan; do not backdate the release. No demonstration
 output is revenue, production output, cost of goods sold, or an accounting
 entry.
 
-## Explicit exclusions
+## Material custody and consumption evidence (Phase 3C.6B)
 
-Phase 3C.6A records operation execution evidence and basic accepted/rejected
-quantity disposition only. It does not implement physical material issues or
-returns, external processor inventory custody, WIP valuation, finished-goods
-inventory receipts, scrap/rework accounting, actual manufacturing cost
-journals, supplier invoices, dispatch, customer invoicing, revenue
-recognition, autonomous simulation progression, or a frontend. The synthetic
-schedules and release thresholds are not validated manufacturing instructions.
+The append-only `production_material_events` ledger connects frozen production
+requirements to the existing inventory movement and reservation ledgers.
+`issue-production-material` issues only against that order's active reservation:
+the physical stock movement and corresponding reservation release share one
+transaction. The movement keeps the inventory service's weighted-average issue
+valuation. Repeating an event with the same idempotency key and payload is a
+replay; reusing the key with different values is rejected.
+
+Consumption is an operational custody disposition, not a general-ledger
+posting. Returns must be explicitly classified as serviceable or quarantined.
+Serviceable returns become unreserved physical stock at the original reservation
+location; quarantined returns go to a facility-scoped quality-quarantine
+location. Both are received at the original issue's allocated carrying value,
+not at a later weighted-average cost. Physical issue and return movements are
+not reversed by changing history; they require a separate inventory correction.
+Non-physical consumption/custody events may be reversed only while they are
+the latest event and no unreversed operation evidence depends on them.
+
+BOM lines may specify an optional `operation_sequence` using the source routing
+sequence (for example 10/20/30). The mapping is frozen in the production order
+snapshot and translated to its ordered execution operation. When mapped,
+internal progress requires sufficient linked material consumption; an
+outsourced operation handoff requires material already issued and transferred
+to the matching registered supplier job. Record external material handoff
+before the operation handoff. Supplier consumption and accepted/rejected
+returns remain explicit custody events. Unmapped material remains visible in
+batch-level reconciliation but does not support a claim that a particular
+operation's material is reconciled.
+
+`production-material-reconciliation-report` reports authorized and issued
+quantities, remaining reservations, internal and outsourced custody, consumed
+and returned material, quarantined/rejected quantities, and operational
+carrying values. `validate-production-materials` independently reconciles
+material events to physical inventory movements, reservation releases and
+frozen BOM requirements. These operational values are not posted to the general
+ledger. When an outsourced operation has accepted output, the report marks
+the raw-material-to-finished-goods transformation unresolved because that
+inventory transition is outside this phase. Cancellation is blocked after any
+material event, including an issue, consumption, return or external-custody
+transfer.
+
+```powershell
+enterprisesim issue-production-material --run execution-A --order PO-00001-00000001 --requirement-sequence 1 --quantity 12.500 --effective-at 2026-03-31T08:00:00 --idempotency-key MAT-ISSUE-001 --reason "issue to operation"
+enterprisesim record-production-material-event --run execution-A --order PO-00001-00000001 --issue-event-id 101 --event-type consumed --quantity 6.250 --effective-at 2026-03-31T10:00:00 --idempotency-key MAT-CONSUMED-001 --reason "measured operation consumption"
+enterprisesim production-material-reconciliation-report --run execution-A --as-of 2026-03-31 --order PO-00001-00000001
+enterprisesim validate-production-materials --run execution-A --as-of 2026-03-31
+```
+
+Phase 3C.6B does not implement WIP valuation, material transformation or
+finished-goods receipts, scrap/rework accounting, actual manufacturing cost
+journals, supplier invoices, dispatch, customer invoicing, revenue recognition,
+autonomous simulation progression, or a frontend. For outsourced processing,
+the processor's raw-material custody is reported separately from accepted
+operation output, and accepted output without a modeled finished-goods
+movement is explicitly flagged as an unresolved transformation. No unsupported
+raw-input-to-output transformation or finished goods inventory movement is
+inferred. The revision-2+ production-release gate remains active, and
+PostgreSQL remains uncertified. Synthetic schedules and release thresholds
+are not validated manufacturing instructions.

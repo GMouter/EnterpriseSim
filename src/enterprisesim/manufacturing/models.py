@@ -84,6 +84,7 @@ class BomLine(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     bom_id: Mapped[int] = mapped_column(ForeignKey("bom_versions.id"))
     material_id: Mapped[int] = mapped_column(ForeignKey("materials.id"))
+    operation_sequence: Mapped[int | None] = mapped_column(Integer, nullable=True)
     quantity: Mapped[Decimal] = mapped_column(Numeric(12, 3))
     unit: Mapped[str] = mapped_column(String(20))
     scrap_rate: Mapped[Decimal] = mapped_column(Numeric(7, 6))

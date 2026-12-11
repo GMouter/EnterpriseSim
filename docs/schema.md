@@ -148,3 +148,22 @@ service serializes writers on the execution-run lock, validates state and
 lineage, and ORM listeners reject update/delete of evidence and external job
 records. The tables record operational evidence only: they do not represent
 inventory transfers/issues, capacity release, WIP or financial journals.
+
+Phase 3C.6B adds optional `bom_lines.operation_sequence` source-routing
+allocations, `production_material_events`, and
+`production_operation_material_evidence`. The frozen BOM retains the source
+routing sequence; order generation resolves it to the ordered execution
+operation. Unallocated legacy BOM lines preserve the existing manufacturing
+master fingerprint; adding a non-null allocation becomes a fingerprinted
+master-data change. Material issue events reference both the authoritative
+`inventory_movements` issue and the inventory reservation being released.
+Subsequent consumption, serviceable/quarantined returns, and outsourced
+handoff/consumption/return events conserve quantity and carrying value against
+that issue. Material returns create normal inventory receipts at the original
+issue valuation; they do not restore the production reservation. Operation
+progress or outsourced operation handoff can link to material evidence only
+when the frozen BOM explicitly allocates the material to that operation.
+Material custody is an operational subledger and does not create general-ledger
+postings, WIP, or finished goods. See
+[production execution](production-execution.md#material-custody-and-consumption-evidence-phase-3c6b)
+for event and validation semantics.

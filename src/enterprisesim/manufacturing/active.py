@@ -72,7 +72,19 @@ def master_fingerprint(session: Session, company_id: int) -> str:
     result = {}
     for model, predicate in selections:
         rows = session.scalars(select(model).where(predicate)).all()
-        values = [{column.name: str(getattr(row, column.name)) for column in model.__table__.columns} for row in rows]
+        values = []
+        for row in rows:
+            serialized = {}
+            for column in model.__table__.columns:
+                value = getattr(row, column.name)
+                if (
+                    model is BomLine
+                    and column.name == "operation_sequence"
+                    and value is None
+                ):
+                    continue
+                serialized[column.name] = str(value)
+            values.append(serialized)
         result[model.__tablename__] = sorted(values, key=lambda x: json.dumps(x, sort_keys=True))
     return digest(json.dumps(result, sort_keys=True, separators=(",", ":")))
 

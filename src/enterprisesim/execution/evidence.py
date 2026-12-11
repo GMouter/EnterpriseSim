@@ -4,13 +4,16 @@ import json
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
 from enterprisesim.execution.models import (
     ExecutionPlanRevision,
     ManufacturingExecutionRun,
     OutsourcedProcessingJob,
+    ProductionMaterialEvent,
+    ProductionMaterialRequirement,
+    ProductionOperationMaterialEvidence,
     ProductionOperationExecutionEvent,
     ProductionOrder,
     ProductionOrderEvent,
@@ -810,6 +813,45 @@ def record_operation_execution_event(
                         "cannot reverse evidence after downstream operation activity; "
                         "reverse downstream evidence first"
                     )
+        material_support = {
+            "status": "not_applicable",
+            "material_event_ids": [],
+        }
+        if event_type in {"progress", "handoff"}:
+            operation_history = session.scalars(select(
+                ProductionOperationExecutionEvent,
+            ).where(
+                ProductionOperationExecutionEvent.operation_id == operation.id,
+                ProductionOperationExecutionEvent.effective_at <= effective_at,
+            ).order_by(
+                ProductionOperationExecutionEvent.sequence,
+            )).all()
+            prior_state = _state_from_events(
+                order, operation, operation_history, effective_at,
+                validate=True, job=job, released_at=release_at,
+                order_cancelled=cancelled_at is not None,
+            )
+            if prior_state["validation_error"] is not None:
+                raise ValueError(prior_state["validation_error"])
+            cumulative_input = Decimal(
+                prior_state[
+                    "handed_off_quantity" if operation.outsourced
+                    else "processed_input_quantity"
+                ],
+            ) + (quantity or ZERO)
+            from enterprisesim.execution.materials import (
+                validate_operation_material_support,
+            )
+
+            material_support = validate_operation_material_support(
+                session,
+                order,
+                operation,
+                cumulative_input,
+                effective_at,
+                event_type=event_type,
+                outsourced_job_id=job_id,
+            )
         event_row = ProductionOperationExecutionEvent(
             execution_run_id=run.id,
             production_order_id=order.id,
@@ -841,12 +883,34 @@ def record_operation_execution_event(
             reason=reason,
             reverses_event_id=reverses_event_id,
             detail_json=json.dumps(
-                {"operational_only": True, "inventory_reconciled": False},
+                {
+                    "operational_only": True,
+                    "inventory_reconciled": False,
+                    "material_support": material_support["status"],
+                    "material_event_ids": material_support["material_event_ids"],
+                },
                 sort_keys=True,
                 separators=(",", ":"),
             ),
         )
         session.add(event_row)
+        session.flush()
+        for material_event_id in material_support["material_event_ids"]:
+            material_event = session.get(
+                ProductionMaterialEvent, material_event_id,
+            )
+            if (
+                material_event is None
+                or material_event.production_order_id != order.id
+                or material_event.operation_id != operation.id
+            ):
+                raise ValueError(
+                    "operation material evidence does not match the frozen order and routing"
+                )
+            session.add(ProductionOperationMaterialEvidence(
+                execution_event_id=event_row.id,
+                material_event_id=material_event.id,
+            ))
         session.flush()
         events = session.scalars(select(
             ProductionOperationExecutionEvent,
@@ -933,6 +997,21 @@ def production_operation_execution_report(
     result = []
     elapsed_without_evidence = []
     complete_and_reconciled = []
+    linked_material_event_ids: dict[int, list[int]] = {}
+    if rows and inspect(session.get_bind()).has_table(
+        ProductionOperationMaterialEvidence.__tablename__,
+    ):
+        for execution_event_id, material_event_id in session.execute(select(
+            ProductionOperationMaterialEvidence.execution_event_id,
+            ProductionOperationMaterialEvidence.material_event_id,
+        ).where(
+            ProductionOperationMaterialEvidence.execution_event_id.in_(
+                [row.id for row in rows],
+            ),
+        )):
+            linked_material_event_ids.setdefault(execution_event_id, []).append(
+                material_event_id,
+            )
     for operation in operations:
         order = orders_by_id[operation.production_order_id]
         events = by_operation.get(operation.id, [])
@@ -959,6 +1038,60 @@ def production_operation_execution_report(
             and state["resource_reconciled"]
             and state["validation_error"] is None
         )
+        material_requirements = session.scalars(select(
+            ProductionMaterialRequirement,
+        ).where(
+            ProductionMaterialRequirement.production_order_id == order.id,
+            ProductionMaterialRequirement.operation_id == operation.id,
+            ProductionMaterialRequirement.requirement_type.in_(
+                ("raw_material", "purchased_component"),
+            ),
+        )).all()
+        material_activity = [
+            row for row in events
+            if row.event_type == ("handoff" if operation.outsourced else "progress")
+        ]
+        reversed_execution_ids = {
+            row.reverses_event_id for row in events
+            if row.event_type == "reversal"
+            and row.reverses_event_id is not None
+        }
+        active_material_activity = [
+            row for row in material_activity
+            if row.id not in reversed_execution_ids
+        ]
+        evidence_ids = sorted({
+            material_event_id
+            for row in active_material_activity
+            for material_event_id in linked_material_event_ids.get(row.id, [])
+        })
+        if not material_requirements:
+            material_evidence_state = (
+                "not_allocated_by_frozen_bom" if material_activity
+                else "no_operation_material_allocation"
+            )
+        elif not active_material_activity:
+            material_evidence_state = "awaiting_operation_material_evidence"
+        elif any(
+            not linked_material_event_ids.get(row.id)
+            for row in active_material_activity
+        ):
+            material_evidence_state = "historical_unreconciled"
+        else:
+            linked_material_events = session.scalars(select(
+                ProductionMaterialEvent,
+            ).where(
+                ProductionMaterialEvent.id.in_(evidence_ids),
+            )).all()
+            if any(
+                row.production_order_id != order.id
+                or row.operation_id != operation.id
+                or row.event_type not in {"consumed", "external_handoff"}
+                for row in linked_material_events
+            ):
+                material_evidence_state = "unresolved_discrepancy"
+            else:
+                material_evidence_state = "supported"
         row = {
             "production_order": order.reference,
             "operation_sequence": operation.sequence,
@@ -1022,6 +1155,9 @@ def production_operation_execution_report(
             ),
             "elapsed_without_sufficient_evidence": unresolved_elapsed,
             "complete_and_reconciled": complete_reconciled,
+            "material_evidence_state": material_evidence_state,
+            "material_evidence_event_ids": evidence_ids,
+            "material_evidence_reconciled": material_evidence_state == "supported",
             "inventory_reconciled": False,
             "capacity_released_automatically": False,
         }
@@ -1036,7 +1172,8 @@ def production_operation_execution_report(
         "recorded_release_is_date_only": True,
         "same_timestamp_ordering": "per-operation sequence",
         "execution_evidence_is_operational_only": True,
-        "inventory_consumption_implemented": False,
+        "inventory_consumption_implemented": True,
+        "operational_material_values_post_to_general_ledger": False,
         "manufacturing_cost_posting_implemented": False,
         "operations": result,
         "elapsed_operations_without_sufficient_evidence": elapsed_without_evidence,

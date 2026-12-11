@@ -661,9 +661,19 @@ def test_operation_event_migration_round_trips_without_evidence(tmp_path):
             assert {
                 "outsourced_processing_jobs",
                 "production_operation_execution_events",
+                "production_material_events",
+                "production_operation_material_evidence",
             } <= set(inspect(connection).get_table_names())
+            assert "operation_sequence" in {
+                column["name"] for column in inspect(connection).get_columns(
+                    "bom_lines",
+                )
+            }
             command.downgrade(config, "base")
             assert "outsourced_processing_jobs" not in inspect(
+                connection,
+            ).get_table_names()
+            assert "production_material_events" not in inspect(
                 connection,
             ).get_table_names()
             command.upgrade(config, "head")
@@ -671,6 +681,13 @@ def test_operation_event_migration_round_trips_without_evidence(tmp_path):
             assert {
                 "outsourced_processing_jobs",
                 "production_operation_execution_events",
+                "production_material_events",
+                "production_operation_material_evidence",
             } <= set(inspect(connection).get_table_names())
+            assert "operation_sequence" in {
+                column["name"] for column in inspect(connection).get_columns(
+                    "bom_lines",
+                )
+            }
     finally:
         engine.dispose()

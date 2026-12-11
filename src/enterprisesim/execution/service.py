@@ -34,6 +34,7 @@ from enterprisesim.execution.models import (
     ExecutionPlanRevision,
     ExecutionPlanRevisionEvent,
     ManufacturingExecutionRun,
+    ProductionMaterialEvent,
     ProductionMaterialRequirement,
     ProductionMaterialReservation,
     ProductionOrder,
@@ -59,7 +60,14 @@ from enterprisesim.inventory.service import (
 )
 from enterprisesim.manufacturing.activation_models import ManufacturingRevision
 from enterprisesim.manufacturing.active import Snapshot, digest, master_fingerprint
-from enterprisesim.manufacturing.models import BomLine, BomVersion, Material, ProductProfile, WorkCentre
+from enterprisesim.manufacturing.models import (
+    BomLine,
+    BomVersion,
+    Material,
+    ProductProfile,
+    RoutingOperation,
+    WorkCentre,
+)
 from enterprisesim.models import Company
 from enterprisesim.mrp.models import MRPCommitmentSnapshot, MRPOrderLine, MRPRun
 from enterprisesim.execution.commitments import production_commitments
@@ -477,6 +485,22 @@ def _effective_bom(
     return versions[0], list(rows)
 
 
+def _production_operation_sequence(
+    session: Session,
+    product_id: int,
+    routing_sequence: int,
+) -> int:
+    sequences = session.scalars(select(RoutingOperation.sequence).where(
+        RoutingOperation.product_id == product_id,
+    ).order_by(RoutingOperation.sequence)).all()
+    try:
+        return sequences.index(routing_sequence) + 1
+    except ValueError as error:
+        raise ValueError(
+            f"BOM material references missing routing operation {routing_sequence}"
+        ) from error
+
+
 def _quantity_rounding(
     quantity: Decimal, item: InventoryItem | None, unit: str, config: ExecutionConfig,
 ) -> tuple[Decimal, str]:
@@ -506,7 +530,18 @@ def _frozen_bom_lines(
     item_by_material = _source_inventory_items(session, company_id)
     frozen: list[dict[str, object]] = []
     requirements: list[dict[str, object]] = []
+    routing_sequences = list(session.scalars(select(RoutingOperation.sequence).where(
+        RoutingOperation.product_id == batch.product_id,
+    ).order_by(RoutingOperation.sequence)))
     for sequence, (line, material) in enumerate(rows, start=1):
+        if (
+            line.operation_sequence is not None
+            and line.operation_sequence not in routing_sequences
+        ):
+            raise ValueError(
+                f"BOM material {material.code} references missing routing operation "
+                f"{line.operation_sequence}"
+            )
         category = material.category.strip().lower()
         is_service = any(label in category for label in config.non_inventory_categories)
         candidates = item_by_material.get(material.id, [])
@@ -550,6 +585,7 @@ def _frozen_bom_lines(
             "required_quantity": str(required_quantity),
             "rounding_method": rounding_method,
             "allocation_method": "batch_staging",
+            "operation_sequence": line.operation_sequence,
         })
         requirements.append({
             "sequence": sequence,
@@ -564,6 +600,7 @@ def _frozen_bom_lines(
             "scrap_rate": D(line.scrap_rate),
             "required_quantity": required_quantity,
             "rounding_method": rounding_method,
+            "operation_sequence": line.operation_sequence,
         })
     return {
         "bom_id": bom.id,
@@ -987,6 +1024,25 @@ def generate_production_orders(session: Session, execution_run_name: str) -> dic
                         allocation_method="external_service_not_stocked",
                     ))
             for requirement in requirements:
+                routing_sequence = requirement.pop("operation_sequence")
+                operation_sequence = (
+                    None if routing_sequence is None else _production_operation_sequence(
+                        session, batch.product_id, routing_sequence,
+                    )
+                )
+                requirement["operation_id"] = (
+                    None if operation_sequence is None else session.scalar(select(
+                        ProductionOrderOperation.id,
+                    ).where(
+                        ProductionOrderOperation.production_order_id == order.id,
+                        ProductionOrderOperation.sequence == operation_sequence,
+                    ))
+                )
+                if operation_sequence is not None and requirement["operation_id"] is None:
+                    raise ValueError(
+                        f"BOM requirement references missing frozen operation "
+                        f"{operation_sequence}"
+                    )
                 session.add(ProductionMaterialRequirement(
                     production_order_id=order.id,
                     **requirement,
@@ -1490,6 +1546,23 @@ def cancel_released_production_order(
                 "production order cancellation is not supported after operation "
                 "execution evidence has been recorded"
             )
+        material_event_count = 0
+        if inspect(session.get_bind()).has_table(
+            ProductionMaterialEvent.__tablename__,
+        ):
+            material_event_count = session.scalar(select(func.count(
+                ProductionMaterialEvent.id,
+            )).where(
+                ProductionMaterialEvent.production_order_id == order.id,
+                ProductionMaterialEvent.effective_at < (
+                    datetime.combine(as_of, datetime.max.time())
+                ),
+            )) or 0
+        if material_event_count:
+            raise ValueError(
+                "production order cancellation is not supported after material "
+                "issue, custody, consumption or return evidence has been recorded"
+            )
         inventory_run = session.get(InventoryRun, run.inventory_run_id)
         if inventory_run is None:
             raise ValueError("execution inventory run is missing")
@@ -1807,12 +1880,25 @@ def _independent_material_reconstruction(
             "quantity_per_start_unit": str(source.quantity), "scrap_rate": str(source.scrap_rate),
             "base_quantity": str(base), "required_quantity": str(required),
             "rounding_method": method, "allocation_method": "batch_staging",
+            "operation_sequence": source.operation_sequence,
         }
         if entry != source_fields:
             raise ValueError(f"frozen BOM component {material.code} differs from independently calculated source")
+        operation_id = None
+        if source.operation_sequence is not None:
+            order_sequence = _production_operation_sequence(
+                session, order.product_id, source.operation_sequence,
+            )
+            operation = session.scalar(select(ProductionOrderOperation).where(
+                ProductionOrderOperation.production_order_id == order.id,
+                ProductionOrderOperation.sequence == order_sequence,
+            ))
+            if operation is None:
+                raise ValueError("frozen BOM component references a missing production operation")
+            operation_id = operation.id
         expected.append((sequence, source.id, material.id, None if item is None else item.id,
                          batch.facility_id, kind, material.code, unit, base, D(source.scrap_rate),
-                         required, method, "batch_staging"))
+                         required, method, "batch_staging", operation_id))
     return frozen, expected
 
 
@@ -2109,7 +2195,7 @@ def validate_production_execution(
             normalized = [
                 (r.sequence, r.bom_line_id, r.material_id, r.inventory_item_id, r.facility_id,
                  r.requirement_type, r.material_code, r.unit, r.base_quantity, r.scrap_rate,
-                 r.required_quantity, r.rounding_method, r.allocation_method)
+                 r.required_quantity, r.rounding_method, r.allocation_method, r.operation_id)
                 for r in material_rows
             ]
             if normalized != expected_normalized:

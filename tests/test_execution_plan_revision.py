@@ -2,6 +2,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 from threading import Barrier
 
 import pytest
@@ -16,6 +17,7 @@ from enterprisesim.execution.models import (
     ProductionMaterialRequirement, ProductionMaterialReservation, ProductionOrder,
     ProductionOrderEvent, ProductionOrderPegging,
 )
+from enterprisesim.db import make_engine
 from enterprisesim.execution.capacity import capacity_commitment_snapshot
 from enterprisesim.execution.commitments import production_commitments
 from enterprisesim.execution.service import (
@@ -309,7 +311,9 @@ def test_commercial_credit_changes_blocked_or_stale_for_revision(mrp_ready):
             )
 
 
-def test_dated_revision_preserves_release_history_and_blocks_new_releases(mrp_ready, capsys):
+def test_dated_revision_preserves_release_history_and_blocks_new_releases(
+    mrp_ready, capsys, tmp_path, sqlite_database_copy, sqlite_database_cleanup,
+):
     with Session(mrp_ready) as session:
         _create_execution_with_horizon(session, "dated-revision-execution")
     released_reference = _fund_and_release_order(mrp_ready, "dated-revision-execution")
@@ -556,10 +560,22 @@ def test_dated_revision_preserves_release_history_and_blocks_new_releases(mrp_re
         assert inventory_snapshot(
             session, OPENING_RUN_KEY, date(2021, 1, 1),
         ) == opening_snapshot_before
-    with mrp_ready.connect() as connection:
-        with pytest.raises(RuntimeError, match="cannot downgrade while revision-aware capacity schedules"):
-            _migration(connection, "downgrade", "d82c19f7a350")
-        connection.rollback()
+    migration_path = tmp_path / "revision-downgrade-guard.db"
+    sqlite_database_copy(Path(mrp_ready.url.database), migration_path)
+    migration_engine = make_engine(
+        f"sqlite:///{migration_path.as_posix()}",
+    )
+    try:
+        with migration_engine.connect() as connection:
+            with pytest.raises(
+                RuntimeError,
+                match="cannot downgrade while revision-aware capacity schedules",
+            ):
+                _migration(connection, "downgrade", "d82c19f7a350")
+            connection.rollback()
+    finally:
+        migration_engine.dispose()
+        sqlite_database_cleanup(migration_path)
 
     with Session(mrp_ready) as session:
         later_snapshot = capacity_commitment_snapshot(

@@ -22,6 +22,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from enterprisesim.models import Base
+from enterprisesim.money import MoneyType
 
 
 class ManufacturingExecutionRun(Base):
@@ -348,6 +349,105 @@ class ProductionMaterialReservation(Base):
     reservation_key: Mapped[str] = mapped_column(String(120), unique=True)
 
 
+class ProductionMaterialEvent(Base):
+    __tablename__ = "production_material_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "issue_event_id", "sequence",
+            name="uq_production_material_event_sequence",
+        ),
+        UniqueConstraint(
+            "execution_run_id", "idempotency_key",
+            name="uq_production_material_event_idempotency",
+        ),
+        UniqueConstraint(
+            "reverses_event_id",
+            name="uq_production_material_event_reversal_target",
+        ),
+        Index(
+            "ix_production_material_order_effective",
+            "production_order_id",
+            "effective_at",
+        ),
+        CheckConstraint("sequence > 0", name="ck_production_material_event_sequence"),
+        CheckConstraint(
+            "event_type IN ('issued','consumed','returned','external_handoff',"
+            "'external_return','external_consumed','reversal')",
+            name="ck_production_material_event_type",
+        ),
+        CheckConstraint(
+            "quantity > 0 AND carrying_value_gbp >= 0",
+            name="ck_production_material_event_amounts",
+        ),
+        CheckConstraint(
+            "disposition IS NULL OR disposition IN "
+            "('serviceable','quarantined','accepted','rejected')",
+            name="ck_production_material_event_disposition",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    execution_run_id: Mapped[int] = mapped_column(
+        ForeignKey("manufacturing_execution_runs.id"),
+    )
+    production_order_id: Mapped[int] = mapped_column(
+        ForeignKey("production_orders.id"),
+    )
+    requirement_id: Mapped[int] = mapped_column(
+        ForeignKey("production_material_requirements.id"),
+    )
+    inventory_item_id: Mapped[int] = mapped_column(ForeignKey("inventory_items.id"))
+    operation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("production_order_operations.id"), nullable=True,
+    )
+    outsourced_job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("outsourced_processing_jobs.id"), nullable=True,
+    )
+    issue_event_id: Mapped[int | None] = mapped_column(
+        ForeignKey("production_material_events.id"), nullable=True,
+    )
+    inventory_movement_id: Mapped[int | None] = mapped_column(
+        ForeignKey("inventory_movements.id"), nullable=True, unique=True,
+    )
+    inventory_reservation_id: Mapped[int | None] = mapped_column(
+        ForeignKey("inventory_reservations.id"), nullable=True,
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    event_type: Mapped[str] = mapped_column(String(30))
+    effective_at: Mapped[datetime] = mapped_column(DateTime)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.current_timestamp(),
+    )
+    quantity: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    unit: Mapped[str] = mapped_column(String(20))
+    carrying_value_gbp: Mapped[Decimal] = mapped_column(MoneyType())
+    disposition: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    source_reference: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(String(120))
+    reason: Mapped[str] = mapped_column(String(300))
+    reverses_event_id: Mapped[int | None] = mapped_column(
+        ForeignKey("production_material_events.id"), nullable=True,
+    )
+
+
+class ProductionOperationMaterialEvidence(Base):
+    __tablename__ = "production_operation_material_evidence"
+    __table_args__ = (
+        UniqueConstraint(
+            "execution_event_id", "material_event_id",
+            name="uq_operation_material_evidence_link",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    execution_event_id: Mapped[int] = mapped_column(
+        ForeignKey("production_operation_execution_events.id"),
+    )
+    material_event_id: Mapped[int] = mapped_column(
+        ForeignKey("production_material_events.id"),
+    )
+
+
 class ProductionOrderEvent(Base):
     __tablename__ = "production_order_events"
     __table_args__ = (
@@ -394,6 +494,10 @@ class ProductionReleaseAudit(Base):
 @event.listens_for(ProductionOrderEvent, "before_delete")
 @event.listens_for(ProductionOperationExecutionEvent, "before_update")
 @event.listens_for(ProductionOperationExecutionEvent, "before_delete")
+@event.listens_for(ProductionMaterialEvent, "before_update")
+@event.listens_for(ProductionMaterialEvent, "before_delete")
+@event.listens_for(ProductionOperationMaterialEvidence, "before_update")
+@event.listens_for(ProductionOperationMaterialEvidence, "before_delete")
 @event.listens_for(OutsourcedProcessingJob, "before_update")
 @event.listens_for(OutsourcedProcessingJob, "before_delete")
 @event.listens_for(ExecutionPlanRevisionEvent, "before_update")

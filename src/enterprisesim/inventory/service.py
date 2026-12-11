@@ -887,6 +887,105 @@ def issue_inventory(
         ).id
 
 
+def issue_reserved_inventory_in_transaction(
+    session: Session,
+    run_key: str,
+    item_code: str,
+    facility_id: int,
+    reservation_key: str,
+    quantity: Decimal,
+    effective_date: date,
+    idempotency_key: str,
+    reason: str,
+) -> tuple[int, int]:
+    """Issue reserved stock and release that reservation in the caller's transaction."""
+    if not session.in_transaction():
+        raise RuntimeError("reserved inventory issue requires an active transaction")
+    if not idempotency_key or not reason:
+        raise ValueError("reserved inventory issue requires an idempotency key and reason")
+    run, item = _get_context(session, run_key, item_code, facility_id, effective_date)
+    quantity = _quantity(item, quantity)
+    reservation = session.scalar(select(InventoryReservation).where(
+        InventoryReservation.run_id == run.id,
+        InventoryReservation.reservation_key == reservation_key,
+    ).with_for_update().execution_options(populate_existing=True))
+    if reservation is None:
+        raise ValueError(f"inventory reservation not found: {reservation_key}")
+    if reservation.item_id != item.id or reservation.facility_id != facility_id:
+        raise ValueError("inventory reservation does not match the issue item and facility")
+    location = session.get(InventoryLocation, reservation.location_id)
+    if location is None:
+        raise ValueError("inventory reservation location is missing")
+
+    expected = {
+        "item_id": item.id,
+        "facility_id": facility_id,
+        "movement_type": "issue",
+        "effective_date": effective_date,
+        "quantity": quantity,
+        "from_location_id": location.id,
+        "to_location_id": None,
+        "reason": reason,
+    }
+    existing = _existing_movement(session, run, idempotency_key, expected)
+    reservation_release_key = f"MFG-ISSUE-REL:{idempotency_key}"
+    if existing is not None:
+        released = session.scalar(select(InventoryReservationEvent).where(
+            InventoryReservationEvent.run_id == run.id,
+            InventoryReservationEvent.idempotency_key == reservation_release_key,
+        ))
+        if (
+            released is None or released.reservation_id != reservation.id
+            or released.action != "release" or released.quantity != quantity
+            or released.effective_date != effective_date
+        ):
+            raise ValueError("existing reserved issue has no matching reservation release")
+        return existing.id, reservation.id
+
+    _check_chronology(session, run, effective_date)
+    reservation_events = session.scalars(select(InventoryReservationEvent).where(
+        InventoryReservationEvent.reservation_id == reservation.id,
+        InventoryReservationEvent.effective_date <= effective_date,
+    ).order_by(
+        InventoryReservationEvent.effective_date,
+        InventoryReservationEvent.id,
+    )).all()
+    active_reserved = sum(
+        (
+            event.quantity if event.action == "reserve" else -event.quantity
+            for event in reservation_events
+        ),
+        ZERO,
+    )
+    if quantity > active_reserved:
+        raise ValueError("reserved issue exceeds the active reservation quantity")
+    pool, location_balance = _pool_and_location(
+        session, run, item, facility_id, location,
+    )
+    locked_pool = session.scalar(
+        select(InventoryBalance).where(
+            InventoryBalance.id == pool.id,
+        ).with_for_update().execution_options(populate_existing=True)
+    )
+    if locked_pool is None:
+        raise ValueError("inventory balance disappeared during reserved issue")
+    if quantity > location_balance.quantity or quantity > locked_pool.quantity:
+        raise ValueError("reserved issue exceeds physical inventory")
+    amount = locked_pool.carrying_value if quantity == locked_pool.quantity else _money(
+        locked_pool.carrying_value * quantity / locked_pool.quantity,
+    )
+    unit_cost = _unit_cost(amount / quantity)
+    movement = _write_movement(
+        session, run, item, facility_id, "issue", effective_date, idempotency_key,
+        quantity, -quantity, amount, -amount, unit_cost, location, None, reason,
+    )
+    release_inventory_reservation_in_transaction(
+        session, run.run_key, reservation.reservation_key, quantity,
+        effective_date, reservation_release_key, reason,
+    )
+    return movement.id, reservation.id
+
+
 def transfer_inventory(
     session: Session, run_key: str, item_code: str, facility_id: int,
     from_location_code: str, to_location_code: str, quantity: Decimal,

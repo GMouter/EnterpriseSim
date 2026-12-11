@@ -1,7 +1,7 @@
 # Development backlog and known limitations
 
 This document records known limitations and deferred work through the
-Phase 3C.6A operation-level execution evidence workstream.
+Phase 3C.6B material custody workstream.
 It is a planning aid, not a commitment to implement every item in the listed
 order.
 
@@ -14,8 +14,9 @@ snapshots, dated run-scoped commercial events/customer-state projections, and
 a synthetic 2021 inventory opening subledger, run-scoped supplier procurement
 with isolated physical-receipt services, dated run-scoped MRP planning,
 finite-capacity schedules, and isolated production orders with material-gated
-release reservations, dated planning revisions, and operation-level
-manufacturing execution evidence. It does not fulfil or dispatch orders,
+release reservations, dated planning revisions, operation-level execution
+evidence, and reservation-backed material custody/consumption. It does not
+fulfil or dispatch orders,
 create supplier/customer
 invoices, recognize revenue, or post operational accounting.
 
@@ -37,9 +38,10 @@ accounting results.
   presenting event scenarios as forecasts.
 - **Inventory continuity and production execution:** connect inventory
   movement services to a continuous procurement/production history before
-  making 2021 stock available in later periods. Add production scheduling,
-  material consumption, yield/scrap and dispatch only after their operational
-  rules and accounting treatment are defined.
+  making 2021 stock available in later periods. Phase 3C.6B provides
+  reservation-backed physical issues, operational consumption/return evidence,
+  and outsourced raw-material custody; it does not yet model input/output
+  transformation, yield/scrap accounting, finished goods, or dispatch.
 - **Inventory costing integration:** validate receipt provenance, lot/batch
   rules, cost adjustments and reservation-to-issue lifecycle against
   operational workflows. The current weighted-average implementation is a
@@ -58,18 +60,15 @@ accounting results.
   manufacturing or customer fulfillment. MRP now proposes dated requirements
   and can release material requisitions, but the Q1 procurement demonstration
   is isolated and does not continue the opening 2021 subledger.
-- **Manufacturing execution integration (Phase 3C.6B):** Phase 3C.6A records
-  immutable, timestamped operation starts/progress/suspension/resumption/
-  completion/cancellation, outsourced handoff/start/return, and accepted or
-  rejected quality dispositions against frozen production orders. It does not
-  issue materials, transfer custody to external processors, reconcile WIP,
-  release capacity, or post costs. Implement an execution-aware replanning and
-  release validator that reconciles remaining quantities, quality, actual
-  resource usage, elapsed operations and unresolved outsourced commitments
-  before considering any change to the revision-2+ release gate.
-  Subsequently define material issues/returns, yield and scrap accounting,
-  WIP valuation, finished-goods receipts, and production cancellation after
-  work has started. Do not equate release with production.
+- **Manufacturing execution completion and costing:** Phase 3C.6A records
+  immutable operation evidence; Phase 3C.6B connects frozen material
+  requirements to reservation-backed physical issues, internal and outsourced
+  custody/consumption, and serviceable or quarantined returns. Neither phase
+  posts manufacturing costs or WIP, records material transformation or
+  finished goods, nor changes capacity commitments based on execution. Define
+  and validate those transitions—including yield, scrap, production
+  cancellation after work starts, and any execution-aware release policy—before
+  changing the revision-2+ release gate. Do not equate release with production.
 - **Scheduling calibration and optimization:** current dispatch rules,
   calendars, maintenance, practical utilization, labour pooling, and downtime
   are illustrative. Validate shift-specific staffing and machine data, and
@@ -451,18 +450,34 @@ accounting.
 
 The Phase 3C.5A-R revision-2+ release gate remains enabled on every backend.
 Phase 3C.6A does not resolve existing historical commitments, remove the
-gate, certify PostgreSQL, or implement material consumption, external
-inventory custody, WIP/cost accounting, finished goods, dispatch, or
-execution-aware replanning.
+gate, certify PostgreSQL, or implement material custody, WIP/cost accounting,
+finished goods, dispatch, or execution-aware replanning.
 
-### Proposed Phase 3C.6B
+## Phase 3C.6B material custody
 
-Build a read-only execution-aware capacity and release assessment first. It
-should validate event lineage and chronology, reconcile processed/returned,
-accepted/rejected and remaining quantities, compare actual machine/labour
-hours to frozen operation workloads, preserve elapsed unresolved work, and
-include outsourced operations without treating supplier dates as evidence.
-Any capacity changes must be dated and justified by reconciled evidence,
-integrated into schedule snapshots, and covered by SQLite concurrency tests
-before revisiting release capabilities. Material issues/returns, external
-processor custody, WIP, and accounting remain separate governed workstreams.
+The material-custody ledger connects production material requirements to the
+authoritative inventory movement and reservation ledgers. Operation-specific
+material support is claimed only where the BOM's source-routing sequence is
+explicitly frozen. SQLite issue operations serialize on the execution-run lock;
+the physical issue and reservation release are atomic. Return valuation
+preserves the original issue value, while operational custody values remain
+outside the general ledger. The revision-2+ release gate remains enabled;
+PostgreSQL is not certified.
+
+Review added focused checks for idempotency payload mismatch, transaction
+rollback after the physical inventory write, and independent detection of a
+corrupted issue valuation. The material-custody test module now passes all four
+tests. Before those review additions, the full SQLite suite reported 200
+passed and 1 skipped in 971.86 seconds; the skipped test is the opt-in
+PostgreSQL migration harness. An isolated SQLite Alembic lifecycle passed
+upgrade-to-head, schema-drift check, downgrade-to-base and re-upgrade-to-head;
+the drift check reported no new operations. Migration checks emit the existing
+SQLAlchemy warning about mutually dependent execution-run and schedule-run
+foreign keys. The full suite must be rerun against the final implementation.
+Opening balance-sheet, receivables and inventory reconciliation regressions
+passed in the earlier full run. PostgreSQL remains unverified.
+
+Remaining design work includes input/output transformation, WIP and
+manufacturing costing, finished-goods inventory, and how reconciled execution
+evidence can release dated machine/labour capacity without treating elapsed
+plans as completion.
