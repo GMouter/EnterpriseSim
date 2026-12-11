@@ -389,9 +389,40 @@ Part 3B branch deliberately leaves the gate active. **PostgreSQL: NOT
 CERTIFIED**; row locking, isolation, migration behavior on a live server and
 application concurrency were not exercised.
 
-Part 4 should add immutable operation-level execution evidence for released,
-started, partially completed, completed, suspended and cancelled work; actual
-quantities, timestamps, quality disposition and resource use must reconcile
-to frozen order/routing data before elapsed capacity can be resolved. Then
-demonstrate a positive revised release on certified SQLite before considering
-any PostgreSQL enablement.
+**Part 4 status: BLOCKED / NOT COMPLETE.** The revision 2+ release gate
+remains active on all backends. The attempted procurement-backed scenario did
+not produce a positive additional release: accepted receipts arrived after
+the relevant scheduled operations had elapsed, leaving no not-yet-started,
+fully fundable orders to release safely. The scenario did not infer production
+completion, adjust inventory or capacity, or bypass validation. See
+[`production-execution.md`](./production-execution.md#part-4-revised-release-assessment)
+for the observed chronology and gate status.
+
+**Part 4R assessment: execution evidence remains a blocker.** The focused
+scenario demonstrated a revision-2 order of 9.604980 units passing commercial,
+physical-material and internal machine/labour schedule checks after accepted
+receipts, but it was not fully release-eligible. Its previously released order
+had an outsourced WC1 operation scheduled 2026-03-31 through 2026-04-05, with
+no execution evidence at the 2026-05-16 revision date. Internal operations
+were scheduled for 2026-06-01 and were not elapsed. The current capacity
+projection omits outsourced operations, so its zero unresolved capacity count
+cannot establish that outsourced processing completed. The fully eligible
+additional quantity is therefore zero; the backend gate also remains active.
+
+The scheduler does not expose a proven defect: MRP tracks dated expected
+procurement supply, while scheduling labels batches conditional but does not
+defer them to receipt dates or allocate anticipated supply per batch. Physical
+release still checks stock and reserves it transactionally. A test-fixture
+countable-material rounding shortfall (21 supplied against 22 required in an
+earlier draft) was corrected by ceiling the initial batch quantity and
+recording the receipt before the final MRP snapshot; no application balance
+code changed.
+
+Do not remove the SQLite gate based on this partial readiness result. The next
+dependency is immutable, operation-level execution evidence—including
+outsourced processing—with released/not-started, started, partially completed,
+completed, suspended and cancelled states, timestamps, quantity and
+quality/resource evidence reconciled to frozen routing. Alternatively, a
+future demonstration must prove every operation in prior released work
+remains unelapsed when new procurement-backed work is assessed. PostgreSQL
+enablement remains a separate, uncertified workstream.

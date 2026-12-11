@@ -145,6 +145,114 @@ driver busy timeout can wait for a competing writer; the service does not
 silently retry a failed transaction, so any surfaced lock error requires
 retrying the complete operation.
 
+### Part 4 revised-release assessment
+
+Part 4 did not complete and the revision 2+ release gate was not removed. The
+procurement-backed demonstration attempted initial MRP, purchase-order
+generation, incremental dated goods receipts, and revised scheduling. In the
+configured scenario, the scheduled production orders with material
+requirements were dated before the relevant accepted receipts. Once receipts
+made those requirements physically available, the corresponding operations
+had elapsed; no not-yet-started, fully fundable order was available for safe
+additional release. This is a chronology failure, not evidence that an elapsed
+released operation completed.
+
+The SQLite release capability therefore remains disabled despite the Part 3B
+integrity certification. PostgreSQL and unknown backends remain uncertified
+and disabled. No revised production release is authorized on any backend.
+There is no positive additional-release reconciliation to report, and no
+artificial completion, inventory adjustment, validator bypass, or
+unsupported capacity adjustment was introduced. A future demonstration must
+produce accepted receipts before eligible scheduled operations while replanning
+before any existing released operation becomes overdue; if it cannot do so
+without manufacturing execution evidence, the execution-evidence dependency
+must be addressed first.
+
+### Part 4R chronology and scheduler assessment
+
+The original Part 4 failure was a scenario-chronology failure, not evidence
+that physical release may use anticipated supply. MRP includes dated open-PO
+and accepted-receipt supply in its projection, but the scheduler's material
+classification is only `ready`, `conditional`, or `blocked`. A conditional
+batch has no computed material-ready date and is scheduled from the planning
+`as_of` date. This is a provisional planning allocation: the scheduler does
+not defer it to each supplier's expected arrival date, nor does it allocate
+anticipated receipts to individual batches. The release service separately
+requires serviceable physical stock and creates reservations transactionally.
+Thus expected supply can inform MRP and conditional scheduling, but cannot
+authorize release; conditional plans may still be too early for their supply
+chronology and can overstate how many competing batches can ultimately be
+funded.
+
+The focused Part 4R regression uses a representative fixture with initial MRP
+and schedule dated **2026-03-31**, a **2026-06-30** horizon, and a procurement
+receipt cutoff of **2026-05-15**. Sales orders in the traced batches were
+accepted on **2026-01-05** and **2026-01-06**, requested for **2026-02-01**,
+and credit-approved on **2026-03-31**. Requisitions were generated from
+**2026-03-31** through **2026-04-05**; purchase lines were placed from
+**2026-03-31**, with expected dates through **2026-05-04**. The supplier
+workflow posted 112 accepted receipt events, totaling **54,382.704383** units,
+with actual dates from **2026-04-13** through **2026-05-15**.
+
+The initial release was **9.604980** units on **2026-03-31**. Its scheduled
+outsourced WC1 operation ran **2026-03-31–2026-04-05**; its internal WC2 and
+WC3 operations were planned for **2026-06-01**. Revised MRP, schedule and
+revision activation were dated **2026-05-16**. A revision-2 order of
+**9.604980** units was scheduled to start **2026-05-16** and finish
+**2026-05-21**. Its commercial, physical-material and scheduled machine/labour
+checks passed without creating reservations. However, the initial released
+order's outsourced operation had already elapsed by the revision date and has
+no execution evidence. The capacity snapshot reports no unresolved elapsed
+machine/labour segment because it intentionally excludes outsourced
+operations; that is not evidence that the supplier operation completed.
+Consequently, the additional order is only a partial readiness candidate:
+**zero quantity is fully eligible** under the conservative elapsed-operation
+rule. The revision-2 release was not invoked; both the unresolved elapsed
+operation and the SQLite backend gate remain blockers.
+
+The test uses the scheduler's supported `DowntimeWindow` input for planned
+facility/work-centre maintenance from **2026-03-31** through **2026-05-31**.
+This explicit scenario assumption moves internal operations into future
+periods; it does not edit capacity balances or bypass schedule validation.
+It is not a change to the configured company assumptions and it does not
+resolve the elapsed outsourced WC1 operation.
+
+No scheduler defect was established. The scheduler clamps newly allocated
+work to `max(as_of, material_ready_date)`, but conditional batches have no
+material-ready date, so the resulting schedule can be provisional rather than
+receipt-aware. Replanning can schedule new unreleased work from its future
+effective date and capacity projection retains internal released commitments.
+It does not move anticipated supply between batches or treat a receipt as
+physical stock. In an earlier draft of the small fixture, the initial
+stock-sizing helper rounded a countable BOM need to 21 units where the
+generated batch required 22. The fixture now uses the configured
+countable-item ceiling precision and posts initial operational stock through
+the inventory receipt service before the initial MRP snapshot. This was a
+test-fixture rounding mismatch, not an application balance defect or a
+post-snapshot inventory change.
+
+In the earlier full-scale Part 4 attempt, planning began on **2026-06-30** for
+a **2026-09-30** horizon. Candidate supplier deliveries were dated around
+**2026-07-14** and **2026-07-21**, while the relevant conditional batches had
+already been scheduled before those arrivals. The earliest infeasible point
+was the initial allocation of conditional work to periods preceding its
+expected supply; after actual receipts, those planned operations had elapsed.
+The smaller Part 4R fixture corrected this receipt-vs-new-operation
+chronology, but still exposed the separately elapsed outsourced operation
+described above.
+
+The missing capability for this timeline is immutable, operation-level
+execution evidence for outsourced work as well as internal work. For outsourced
+steps, evidence must link the supplier job or purchase-order line, actual
+handoff/start and return/completion timestamps, returned quantity, and
+acceptance/rejection disposition; none may be inferred from supplier expected
+dates. Required states and minimum evidence are described below. A future
+scenario can avoid that dependency only if accepted receipts and replanning
+both precede the start of every existing released operation; the current
+supplier lead times and outsourced first step do not permit that in this
+fixture. Do not remove the revision-2+ gate based on this partial readiness
+result.
+
 PostgreSQL remains a separate, unverified workstream. Its intended lock order
 is execution-run rows in ascending ID order, sales-order rows, sales-order
 lines, then inventory reservation/balance rows; SQLite tests do not establish
