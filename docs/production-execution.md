@@ -241,17 +241,14 @@ The smaller Part 4R fixture corrected this receipt-vs-new-operation
 chronology, but still exposed the separately elapsed outsourced operation
 described above.
 
-The missing capability for this timeline is immutable, operation-level
-execution evidence for outsourced work as well as internal work. For outsourced
-steps, evidence must link the supplier job or purchase-order line, actual
-handoff/start and return/completion timestamps, returned quantity, and
-acceptance/rejection disposition; none may be inferred from supplier expected
-dates. Required states and minimum evidence are described below. A future
-scenario can avoid that dependency only if accepted receipts and replanning
-both precede the start of every existing released operation; the current
-supplier lead times and outsourced first step do not permit that in this
-fixture. Do not remove the revision-2+ gate based on this partial readiness
-result.
+At the time of the Part 4R assessment, the application had no immutable
+operation-level execution evidence for internal or outsourced work. Phase
+3C.6A now implements that evidence path for newly simulated runs: outsourced
+steps link a supplier job, timestamped handoff/start/return, returned quantity,
+and acceptance/rejection disposition; none is inferred from supplier dates.
+The historical Part 4R fixture remains unchanged and unresolved. Do not remove
+the revision-2+ gate based on the earlier partial-readiness result or on
+evidence alone.
 
 PostgreSQL remains a separate, unverified workstream. Its intended lock order
 is execution-run rows in ascending ID order, sales-order rows, sales-order
@@ -276,32 +273,68 @@ The harness is opt-in and was not run where PostgreSQL is unavailable. It
 currently certifies only isolated migration upgrade/downgrade behavior, not
 application concurrency or release safety.
 
-### Future execution evidence for elapsed capacity
+### Phase 3C.6A operation-level execution evidence
 
-Elapsed scheduled dates never imply that work started or completed. The
-execution workflow needed to resolve an elapsed commitment is deferred; it
-must preserve an immutable, ordered evidence history with operation-level
-quantities, timestamps, authorizing user/source and reconciliation to the
-order's frozen routing and facility/work-centre identity. The required states
-and minimum evidence are:
+`production_operation_execution_events` is an append-only, run-locked ledger
+against the released production order, frozen operation, and originating plan
+revision. `outsourced_processing_jobs` binds an outsourced operation to a
+supplier and an external job reference; an optional purchase-order line is
+accepted only when its supplier profile is explicitly an outsourced-processing
+service. A normal material purchase receipt is never outsourced completion
+evidence. The job relationship is traceability only: it does not dispatch,
+transfer, receive, reserve, or value physical inventory.
 
-| Future state | Evidence required before changing remaining capacity |
+The ledger distinguishes the following states. "Pending inspection" is a
+derived quantity (`processed/returned output - accepted - rejected`), not an
+assumption that a delivered or processed quantity is good.
+
+| State | Evidence and transition |
 |---|---|
-| Released, not started | Existing release audit and reservations; no actual capacity is inferred. |
-| Started | Explicit start event for the order and operation, effective timestamp, source/user, and confirmation that the planned resource is correct. |
-| Partially completed | Start evidence plus cumulative completed-good quantity, rejected/scrapped quantity and actual consumed machine/labour hours; remaining work must reconcile to frozen routing and quantities. |
-| Completed | Explicit completion event, completion timestamp, final good/scrap disposition and reconciled actual resource usage; only the completed operation's future planned load may be removed. |
-| Suspended | Suspension timestamp and reason, completed quantity and consumed resource evidence, plus a reviewed remaining-work estimate; retain remaining capacity until a revised dated schedule accounts for it. |
-| Cancelled | Explicit cancellation event and effective timestamp. Unstarted future work may release capacity from that date; started work additionally requires completed/remaining quantities, consumed resources and quality disposition. |
+| Released, not started | Derived from the existing date-only production-order release event. No operation timestamp or completion is inferred. |
+| Started | Timestamped internal `started` event, or timestamped outsourced `handoff` linked to the supplier job. |
+| Partially completed | Internal input progress with actual machine and direct-labour hours, or outsourced returned quantities; output remains pending until disposition. |
+| Suspended | Timestamp and reason; ordinary progress/return is rejected until a later resume. |
+| Completed | All frozen input is processed/handed off, expected output is returned/produced, and every output quantity is accepted or rejected. Rejected output is never accepted downstream. |
+| Cancelled | Explicit operation cancellation preserves prior quantities and events; it does not make partial work complete or automatically release capacity. |
 
-No such execution states or evidence records are implemented in Part 3B.
-A valid positive replanning demonstration is possible before released
-commitments become overdue: the prepared regression scenario activates a
-revision effective 1 April while its released operations remain in the
-forward plan. It demonstrates capacity-aware replanning and order generation
-only; the later-revision release gate still prevents operational release.
-Once an operation's planned end has elapsed without evidence, forward
-replanning/release remains blocked until Part 4 supplies the evidence path.
+Timestamps are timezone-naive UTC, consistent with the existing SQLite/PostgreSQL
+`DateTime` convention. The service rejects future evidence. Existing release
+and order-cancellation events contain only dates, so no release/cancellation
+time is fabricated: evidence must be on or after the release calendar date,
+and any evidence on the cancellation date is conservatively rejected. For
+events on the same operation with equal timestamps, the per-operation sequence
+is authoritative; a downstream operation must have a strictly later timestamp
+than its predecessor's completion because there is no cross-operation event
+sequence. Historical reports apply a correction only from its effective timestamp.
+Corrections append a reversal of the latest event and then require corrected
+evidence to be appended; no event or supplier-job row is overwritten.
+
+Only a full-batch transfer is supported. A downstream operation cannot start
+until its immediate predecessor is completed and its accepted quantity exactly
+matches the downstream frozen input quantity. Accepted and rejected quantities
+are recorded at six-decimal precision in the explicit unit (`operation_units`
+for internal work or the registered outsourced job unit). Actual resource
+hours are evidence only, not a cost posting or an automatic capacity
+adjustment.
+
+The read-only `production-operation-execution-report` projects operation state
+at a requested timestamp and reports planned/actual times, input/output
+quantities, quality disposition, actual resource hours, elapsed unresolved
+operations (including outsourced steps), and quantity/resource reconciliation.
+It flags actual resource usage above the frozen planned envelope and exposes
+machine/labour variances. It explicitly reports that inventory is not
+reconciled and capacity is not automatically released. Released reservations,
+production-order snapshots, schedule snapshots, and all prior planning revisions
+remain unchanged.
+
+The Part 4R fixture's historical outsourced operation remains unresolved:
+the application does not fabricate evidence for that past run. A new
+explicitly simulated run can record outsourced handoff, supplier processing,
+return, inspection, and internal work. This establishes the minimum evidence
+path but does not itself make revised release safe. The revision-2+ release
+gate remains active on SQLite, PostgreSQL, and unknown backends until a later
+execution-aware replanning phase integrates actual progress, remaining work,
+resource reconciliation, and dated capacity continuity.
 
 Reports expose the active revision and revision states as of the requested
 date. Release, cancellation, and commercial credit changes cannot be
@@ -431,7 +464,22 @@ enterprisesim blocked-production-orders --run execution-A --as-of 2026-03-31
 enterprisesim production-material-reservations --run execution-A --as-of 2026-03-31
 enterprisesim validate-production-release --run execution-A --as-of 2026-03-31
 enterprisesim export-production-execution --run execution-A --as-of 2026-03-31 --output-prefix execution-A
+enterprisesim register-outsourced-processing-job --run execution-A --order PO-00001-00000001 --operation-sequence 1 --supplier-id 7 --external-reference EXT-456 --authorized-input-quantity 25 --quantity-unit operation_units
+enterprisesim record-outsourced-processing-event --run execution-A --order PO-00001-00000001 --operation-sequence 1 --event-type handoff --outsourced-job-reference EXT-456 --effective-at 2026-03-31T08:00:00 --quantity 25 --idempotency-key EXT-456-handoff
+enterprisesim record-outsourced-processing-event --run execution-A --order PO-00001-00000001 --operation-sequence 1 --event-type supplier_started --outsourced-job-reference EXT-456 --effective-at 2026-03-31T09:00:00 --idempotency-key EXT-456-start
+enterprisesim record-outsourced-processing-event --run execution-A --order PO-00001-00000001 --operation-sequence 1 --event-type returned --outsourced-job-reference EXT-456 --effective-at 2026-03-31T12:00:00 --quantity 25 --idempotency-key EXT-456-return
+enterprisesim record-operation-quality-disposition --run execution-A --order PO-00001-00000001 --operation-sequence 1 --outsourced-job-reference EXT-456 --effective-at 2026-03-31T13:00:00 --quantity 25 --disposition accepted --idempotency-key EXT-456-inspection
+enterprisesim production-operation-execution-report --run execution-A --as-of 2026-03-31T14:00:00
 ```
+
+Internal operations use `record-production-operation-event` for start,
+progress, suspension, resumption, completion, cancellation, and correction.
+Internal progress requires `--quantity`, `--machine-hours`, and
+`--labour-hours`; quality disposition is recorded through
+`record-operation-quality-disposition`. All event commands require an
+idempotency key and effective timestamp. Event timestamps use UTC without a
+timezone suffix; timezone-aware input is rejected rather than silently
+converted.
 
 To evaluate a different release policy, create a distinct, compatible
 inventory run with the same as-of stock and reservation snapshot, then pass
@@ -451,8 +499,10 @@ entry.
 
 ## Explicit exclusions
 
-This phase does not implement production execution, actual material
-consumption, yield/scrap realization, WIP costing, finished-goods creation,
-inventory movements from production, dispatch, invoicing, revenue recognition,
-accounting journals, or a frontend. The synthetic schedules and release
-thresholds are not validated manufacturing instructions.
+Phase 3C.6A records operation execution evidence and basic accepted/rejected
+quantity disposition only. It does not implement physical material issues or
+returns, external processor inventory custody, WIP valuation, finished-goods
+inventory receipts, scrap/rework accounting, actual manufacturing cost
+journals, supplier invoices, dispatch, customer invoicing, revenue
+recognition, autonomous simulation progression, or a frontend. The synthetic
+schedules and release thresholds are not validated manufacturing instructions.

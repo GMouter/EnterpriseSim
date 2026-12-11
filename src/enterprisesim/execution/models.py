@@ -9,6 +9,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     Numeric,
     String,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
     event,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -176,6 +178,122 @@ class ProductionOrderOperation(Base):
     external_lead_days: Mapped[int] = mapped_column(Integer, default=0)
 
 
+class OutsourcedProcessingJob(Base):
+    __tablename__ = "outsourced_processing_jobs"
+    __table_args__ = (
+        UniqueConstraint("operation_id", name="uq_outsourced_job_operation"),
+        UniqueConstraint("execution_run_id", "external_reference",
+                         name="uq_outsourced_job_external_reference"),
+        CheckConstraint(
+            "authorized_input_quantity > 0",
+            name="ck_outsourced_job_authorized_quantity",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    execution_run_id: Mapped[int] = mapped_column(
+        ForeignKey("manufacturing_execution_runs.id"),
+    )
+    production_order_id: Mapped[int] = mapped_column(
+        ForeignKey("production_orders.id"),
+    )
+    operation_id: Mapped[int] = mapped_column(
+        ForeignKey("production_order_operations.id"),
+    )
+    supplier_id: Mapped[int] = mapped_column(ForeignKey("suppliers.id"))
+    purchase_order_line_id: Mapped[int | None] = mapped_column(
+        ForeignKey("purchase_order_lines.id"), nullable=True,
+    )
+    external_reference: Mapped[str] = mapped_column(String(120))
+    authorized_input_quantity: Mapped[Decimal] = mapped_column(Numeric(24, 6))
+    quantity_unit: Mapped[str] = mapped_column(String(30))
+    source: Mapped[str] = mapped_column(String(60))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.current_timestamp(),
+    )
+
+
+class ProductionOperationExecutionEvent(Base):
+    __tablename__ = "production_operation_execution_events"
+    __table_args__ = (
+        UniqueConstraint("operation_id", "sequence",
+                         name="uq_operation_execution_event_sequence"),
+        UniqueConstraint("execution_run_id", "idempotency_key",
+                         name="uq_operation_execution_event_idempotency"),
+        Index(
+            "ix_operation_execution_run_effective",
+            "execution_run_id",
+            "effective_at",
+        ),
+        CheckConstraint("sequence > 0", name="ck_operation_execution_sequence"),
+        CheckConstraint(
+            "event_type IN ('started','progress','suspended','resumed','completed',"
+            "'cancelled','quality_disposition','handoff','supplier_started','returned',"
+            "'reversal')",
+            name="ck_operation_execution_event_type",
+        ),
+        CheckConstraint(
+            "quantity IS NULL OR quantity >= 0",
+            name="ck_operation_execution_quantity",
+        ),
+        CheckConstraint(
+            "accepted_quantity >= 0 AND rejected_quantity >= 0 "
+            "AND machine_hours >= 0 AND labour_hours >= 0",
+            name="ck_operation_execution_measurements",
+        ),
+        CheckConstraint(
+            "quality_disposition IS NULL OR quality_disposition IN ('accepted','rejected')",
+            name="ck_operation_execution_quality_disposition",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    execution_run_id: Mapped[int] = mapped_column(
+        ForeignKey("manufacturing_execution_runs.id"),
+    )
+    production_order_id: Mapped[int] = mapped_column(
+        ForeignKey("production_orders.id"),
+    )
+    operation_id: Mapped[int] = mapped_column(
+        ForeignKey("production_order_operations.id"),
+    )
+    plan_revision_id: Mapped[int] = mapped_column(
+        ForeignKey("execution_plan_revisions.id"),
+    )
+    outsourced_job_id: Mapped[int | None] = mapped_column(
+        ForeignKey("outsourced_processing_jobs.id"), nullable=True,
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    event_type: Mapped[str] = mapped_column(String(30))
+    effective_at: Mapped[datetime] = mapped_column(DateTime)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.current_timestamp(),
+    )
+    quantity: Mapped[Decimal | None] = mapped_column(Numeric(24, 6))
+    quantity_unit: Mapped[str | None] = mapped_column(String(30))
+    quality_disposition: Mapped[str | None] = mapped_column(String(20))
+    accepted_quantity: Mapped[Decimal] = mapped_column(
+        Numeric(24, 6), default=Decimal(0), server_default=text("0"),
+    )
+    rejected_quantity: Mapped[Decimal] = mapped_column(
+        Numeric(24, 6), default=Decimal(0), server_default=text("0"),
+    )
+    machine_hours: Mapped[Decimal | None] = mapped_column(
+        Numeric(18, 6), nullable=True,
+    )
+    labour_hours: Mapped[Decimal | None] = mapped_column(
+        Numeric(18, 6), nullable=True,
+    )
+    source: Mapped[str] = mapped_column(String(60))
+    source_reference: Mapped[str | None] = mapped_column(String(120))
+    idempotency_key: Mapped[str] = mapped_column(String(120))
+    reason: Mapped[str] = mapped_column(String(300))
+    reverses_event_id: Mapped[int | None] = mapped_column(
+        ForeignKey("production_operation_execution_events.id"), nullable=True,
+    )
+    detail_json: Mapped[str] = mapped_column(Text)
+
+
 class ProductionMaterialRequirement(Base):
     __tablename__ = "production_material_requirements"
     __table_args__ = (
@@ -274,6 +392,10 @@ class ProductionReleaseAudit(Base):
 
 @event.listens_for(ProductionOrderEvent, "before_update")
 @event.listens_for(ProductionOrderEvent, "before_delete")
+@event.listens_for(ProductionOperationExecutionEvent, "before_update")
+@event.listens_for(ProductionOperationExecutionEvent, "before_delete")
+@event.listens_for(OutsourcedProcessingJob, "before_update")
+@event.listens_for(OutsourcedProcessingJob, "before_delete")
 @event.listens_for(ExecutionPlanRevisionEvent, "before_update")
 @event.listens_for(ExecutionPlanRevisionEvent, "before_delete")
 @event.listens_for(ProductionReleaseAudit, "before_update")

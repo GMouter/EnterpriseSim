@@ -1,7 +1,7 @@
 # Development backlog and known limitations
 
 This document records known limitations and deferred work through the
-Phase 3C.5A-R Part 3B SQLite integrity workstream.
+Phase 3C.6A operation-level execution evidence workstream.
 It is a planning aid, not a commitment to implement every item in the listed
 order.
 
@@ -14,8 +14,9 @@ snapshots, dated run-scoped commercial events/customer-state projections, and
 a synthetic 2021 inventory opening subledger, run-scoped supplier procurement
 with isolated physical-receipt services, dated run-scoped MRP planning,
 finite-capacity schedules, and isolated production orders with material-gated
-release reservations and dated planning revisions. It does not
-execute production, fulfil or dispatch orders, create supplier/customer
+release reservations, dated planning revisions, and operation-level
+manufacturing execution evidence. It does not fulfil or dispatch orders,
+create supplier/customer
 invoices, recognize revenue, or post operational accounting.
 
 Economic, demand, pricing, quotation and customer-conversion assumptions are
@@ -57,12 +58,18 @@ accounting results.
   manufacturing or customer fulfillment. MRP now proposes dated requirements
   and can release material requisitions, but the Q1 procurement demonstration
   is isolated and does not continue the opening 2021 subledger.
-- **Production execution:** scheduled batches can now generate run-isolated
-  production orders and reserve materials for authorized release. Still define
-  actual starts/completions, operator/machine execution, material issues,
-  yield/scrap realization, quality dispositions, WIP costing, output capture,
-  and production cancellation after work has started. Do not equate release
-  with production.
+- **Manufacturing execution integration (Phase 3C.6B):** Phase 3C.6A records
+  immutable, timestamped operation starts/progress/suspension/resumption/
+  completion/cancellation, outsourced handoff/start/return, and accepted or
+  rejected quality dispositions against frozen production orders. It does not
+  issue materials, transfer custody to external processors, reconcile WIP,
+  release capacity, or post costs. Implement an execution-aware replanning and
+  release validator that reconciles remaining quantities, quality, actual
+  resource usage, elapsed operations and unresolved outsourced commitments
+  before considering any change to the revision-2+ release gate.
+  Subsequently define material issues/returns, yield and scrap accounting,
+  WIP valuation, finished-goods receipts, and production cancellation after
+  work has started. Do not equate release with production.
 - **Scheduling calibration and optimization:** current dispatch rules,
   calendars, maintenance, practical utilization, labour pooling, and downtime
   are illustrative. Validate shift-specific staffing and machine data, and
@@ -398,7 +405,7 @@ completion, adjust inventory or capacity, or bypass validation. See
 [`production-execution.md`](./production-execution.md#part-4-revised-release-assessment)
 for the observed chronology and gate status.
 
-**Part 4R assessment: execution evidence remains a blocker.** The focused
+**Part 4R historical assessment: execution evidence was a blocker.** The focused
 scenario demonstrated a revision-2 order of 9.604980 units passing commercial,
 physical-material and internal machine/labour schedule checks after accepted
 receipts, but it was not fully release-eligible. Its previously released order
@@ -407,7 +414,9 @@ no execution evidence at the 2026-05-16 revision date. Internal operations
 were scheduled for 2026-06-01 and were not elapsed. The current capacity
 projection omits outsourced operations, so its zero unresolved capacity count
 cannot establish that outsourced processing completed. The fully eligible
-additional quantity is therefore zero; the backend gate also remains active.
+additional quantity was therefore zero; the backend gate remained active.
+Phase 3C.6A adds a valid evidence path for newly simulated work but does not
+backfill or resolve this historical order.
 
 The scheduler does not expose a proven defect: MRP tracks dated expected
 procurement supply, while scheduling labels batches conditional but does not
@@ -418,11 +427,42 @@ earlier draft) was corrected by ceiling the initial batch quantity and
 recording the receipt before the final MRP snapshot; no application balance
 code changed.
 
-Do not remove the SQLite gate based on this partial readiness result. The next
-dependency is immutable, operation-level execution evidence—including
-outsourced processing—with released/not-started, started, partially completed,
-completed, suspended and cancelled states, timestamps, quantity and
-quality/resource evidence reconciled to frozen routing. Alternatively, a
-future demonstration must prove every operation in prior released work
-remains unelapsed when new procurement-backed work is assessed. PostgreSQL
-enablement remains a separate, uncertified workstream.
+Do not remove the SQLite gate based on this partial readiness result. Phase
+3C.6A now supplies an operation-level evidence path for a newly simulated run;
+the historical Part 4R order is intentionally not backfilled. Its remaining
+dependency is execution-aware planning that reconciles completed and
+remaining quantities, quality, actual resource usage, elapsed operations and
+outsourced commitments before any revised release can be considered.
+PostgreSQL enablement remains a separate, uncertified workstream.
+
+## Phase 3C.6A operation execution evidence
+
+The immutable evidence ledger is implemented on branch
+`phase-3c6a-operation-execution-evidence`. Events are serialized on the
+execution-run lock, tied to the originating plan revision and frozen operation,
+ordered per operation, idempotent on retry, and corrected only through an
+append-only reversal. Outsourced operations require a registered supplier/job
+relationship, full-batch handoff, supplier-start evidence before return, and
+quantity-conserving accepted/rejected disposition. Partial-batch transfer is
+not supported. Reports reconstruct historical states and show elapsed work
+without sufficient evidence, including outsourced steps. Evidence does not
+change stock, reservations, schedule snapshots, capacity commitments, or
+accounting.
+
+The Phase 3C.5A-R revision-2+ release gate remains enabled on every backend.
+Phase 3C.6A does not resolve existing historical commitments, remove the
+gate, certify PostgreSQL, or implement material consumption, external
+inventory custody, WIP/cost accounting, finished goods, dispatch, or
+execution-aware replanning.
+
+### Proposed Phase 3C.6B
+
+Build a read-only execution-aware capacity and release assessment first. It
+should validate event lineage and chronology, reconcile processed/returned,
+accepted/rejected and remaining quantities, compare actual machine/labour
+hours to frozen operation workloads, preserve elapsed unresolved work, and
+include outsourced operations without treating supplier dates as evidence.
+Any capacity changes must be dated and justified by reconciled evidence,
+integrated into schedule snapshots, and covered by SQLite concurrency tests
+before revisiting release capabilities. Material issues/returns, external
+processor custody, WIP, and accounting remain separate governed workstreams.

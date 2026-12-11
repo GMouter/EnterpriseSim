@@ -4,12 +4,12 @@ import csv
 import hashlib
 import json
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
 
 from pydantic import ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select
 from sqlalchemy.orm import Session
 
 from enterprisesim.execution.capacity import capacity_commitment_snapshot
@@ -38,6 +38,7 @@ from enterprisesim.execution.models import (
     ProductionMaterialReservation,
     ProductionOrder,
     ProductionOrderEvent,
+    ProductionOperationExecutionEvent,
     ProductionOrderOperation,
     ProductionOrderPegging,
     ProductionReleaseAudit,
@@ -1472,6 +1473,23 @@ def cancel_released_production_order(
         status = _order_status_at(session, order, as_of)
         if status != "released":
             raise ValueError("only a released, unstarted production order can be cancelled")
+        execution_evidence_count = 0
+        if inspect(session.get_bind()).has_table(
+            ProductionOperationExecutionEvent.__tablename__,
+        ):
+            execution_evidence_count = session.scalar(select(func.count(
+                ProductionOperationExecutionEvent.id,
+            )).where(
+                ProductionOperationExecutionEvent.production_order_id == order.id,
+                ProductionOperationExecutionEvent.effective_at < (
+                    datetime.combine(as_of, datetime.max.time())
+                ),
+            )) or 0
+        if execution_evidence_count:
+            raise ValueError(
+                "production order cancellation is not supported after operation "
+                "execution evidence has been recorded"
+            )
         inventory_run = session.get(InventoryRun, run.inventory_run_id)
         if inventory_run is None:
             raise ValueError("execution inventory run is missing")

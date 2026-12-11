@@ -123,7 +123,8 @@ execution-run identity, as-of date, canonical capacity snapshot and fingerprint
 used by a revised schedule; `production_schedule_capacity_periods` separates
 carried-forward committed hours from newly allocated hours. Capacity is
 aggregated hourly by work centre for machines and facility for direct labour.
-Later revisions remain unable to authorize releases pending Part 3 review.
+Later revisions remain unable to authorize releases under the retained safety
+gate.
 Production orders are generated only for scheduled batches and freeze their
 effective BOM, routing, and customer-order pegging. Dated events preserve
 release blocks, release, and explicit cancellation. Physical reservation
@@ -132,3 +133,18 @@ change stock quantities, carrying values, or journal lines. Release audits
 capture physical inventory hashes before/after. See
 [production order release](production-execution.md) for release gates,
 quantity derivation, isolation, reporting, and exclusions.
+
+Phase 3C.6A adds `outsourced_processing_jobs` and
+`production_operation_execution_events`. An outsourced job links one frozen
+outsourced operation to a supplier, an external job reference, an authorized
+full-batch input quantity and unit, plus an optional supplier-profile-validated
+outsourced-processing purchase-order line. Execution events link the
+production order, operation, originating plan revision, optional external job,
+per-operation sequence, effective and recorded timestamps, six-decimal
+quantity, accepted/rejected disposition, actual machine/labour hours, evidence
+source/reference, idempotency key and optional reversal target. SQL constraints
+enforce core identity, uniqueness and non-negative values; the execution
+service serializes writers on the execution-run lock, validates state and
+lineage, and ORM listeners reject update/delete of evidence and external job
+records. The tables record operational evidence only: they do not represent
+inventory transfers/issues, capacity release, WIP or financial journals.

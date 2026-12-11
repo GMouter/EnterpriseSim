@@ -5,7 +5,7 @@ import csv
 import json
 import os
 import sys
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import select
@@ -79,6 +79,11 @@ from enterprisesim.scheduling.demo import (
     run_scheduling_demonstration,
 )
 from enterprisesim.execution.config import load_execution_config
+from enterprisesim.execution.evidence import (
+    production_operation_execution_report,
+    record_operation_execution_event,
+    register_outsourced_processing_job,
+)
 from enterprisesim.execution.service import (
     cancel_released_production_order,
     create_execution_plan_revision,
@@ -579,6 +584,63 @@ def main(argv: list[str] | None = None) -> int:
     execution_demo.add_argument("--as-of", type=date.fromisoformat, required=True)
     execution_demo.add_argument("--run-prefix", default="phase3c5a-execution")
     execution_demo.add_argument("--execution-config")
+    execution_event = sub.add_parser("record-production-operation-event")
+    execution_event.add_argument("--run", required=True)
+    execution_event.add_argument("--order", required=True)
+    execution_event.add_argument("--operation-sequence", type=int, required=True)
+    execution_event.add_argument("--event-type", choices=[
+        "started", "progress", "suspended", "resumed", "completed",
+        "cancelled", "reversal",
+    ], required=True)
+    execution_event.add_argument("--effective-at", type=datetime.fromisoformat, required=True)
+    execution_event.add_argument("--idempotency-key", required=True)
+    execution_event.add_argument("--quantity", type=Decimal)
+    execution_event.add_argument("--machine-hours", type=Decimal)
+    execution_event.add_argument("--labour-hours", type=Decimal)
+    execution_event.add_argument("--source", default="operator")
+    execution_event.add_argument("--source-reference")
+    execution_event.add_argument("--reason", default="")
+    execution_event.add_argument("--reverses-event-id", type=int)
+    outsourced_job = sub.add_parser("register-outsourced-processing-job")
+    outsourced_job.add_argument("--run", required=True)
+    outsourced_job.add_argument("--order", required=True)
+    outsourced_job.add_argument("--operation-sequence", type=int, required=True)
+    outsourced_job.add_argument("--supplier-id", type=int, required=True)
+    outsourced_job.add_argument("--external-reference", required=True)
+    outsourced_job.add_argument("--authorized-input-quantity", type=Decimal, required=True)
+    outsourced_job.add_argument("--quantity-unit", required=True)
+    outsourced_job.add_argument("--purchase-order-line-id", type=int)
+    outsourced_job.add_argument("--source", default="operator")
+    outsourced_event = sub.add_parser("record-outsourced-processing-event")
+    outsourced_event.add_argument("--run", required=True)
+    outsourced_event.add_argument("--order", required=True)
+    outsourced_event.add_argument("--operation-sequence", type=int, required=True)
+    outsourced_event.add_argument("--event-type", choices=[
+        "handoff", "supplier_started", "returned", "suspended",
+        "resumed", "completed", "cancelled", "reversal",
+    ], required=True)
+    outsourced_event.add_argument("--effective-at", type=datetime.fromisoformat, required=True)
+    outsourced_event.add_argument("--idempotency-key", required=True)
+    outsourced_event.add_argument("--outsourced-job-reference", required=True)
+    outsourced_event.add_argument("--quantity", type=Decimal)
+    outsourced_event.add_argument("--source", default="operator")
+    outsourced_event.add_argument("--source-reference")
+    outsourced_event.add_argument("--reason", default="")
+    outsourced_event.add_argument("--reverses-event-id", type=int)
+    quality_event = sub.add_parser("record-operation-quality-disposition")
+    quality_event.add_argument("--run", required=True)
+    quality_event.add_argument("--order", required=True)
+    quality_event.add_argument("--operation-sequence", type=int, required=True)
+    quality_event.add_argument("--effective-at", type=datetime.fromisoformat, required=True)
+    quality_event.add_argument("--idempotency-key", required=True)
+    quality_event.add_argument("--quantity", type=Decimal, required=True)
+    quality_event.add_argument("--disposition", choices=["accepted", "rejected"], required=True)
+    quality_event.add_argument("--source", default="quality")
+    quality_event.add_argument("--source-reference")
+    quality_event.add_argument("--outsourced-job-reference")
+    execution_evidence_report = sub.add_parser("production-operation-execution-report")
+    execution_evidence_report.add_argument("--run", required=True)
+    execution_evidence_report.add_argument("--as-of", type=datetime.fromisoformat, required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "init-db":
@@ -700,6 +762,11 @@ def main(argv: list[str] | None = None) -> int:
             "release-production-orders", "cancel-production-order",
             "validate-production-release", "export-production-execution",
             "run-production-release-demo",
+            "record-production-operation-event",
+            "register-outsourced-processing-job",
+            "record-outsourced-processing-event",
+            "record-operation-quality-disposition",
+            "production-operation-execution-report",
         }
         if args.command in execution_commands:
             engine = make_engine(args.database_url)
@@ -721,6 +788,51 @@ def main(argv: list[str] | None = None) -> int:
                         )
                     elif args.command == "generate-production-orders":
                         result = generate_production_orders(session, args.run)
+                    elif args.command == "record-production-operation-event":
+                        result = record_operation_execution_event(
+                            session, args.run, args.order, args.operation_sequence,
+                            args.event_type, args.effective_at, args.idempotency_key,
+                            quantity=args.quantity,
+                            actual_machine_hours=args.machine_hours,
+                            actual_labour_hours=args.labour_hours,
+                            source=args.source,
+                            source_reference=args.source_reference,
+                            reason=args.reason,
+                            reverses_event_id=args.reverses_event_id,
+                        )
+                    elif args.command == "register-outsourced-processing-job":
+                        result = register_outsourced_processing_job(
+                            session, args.run, args.order, args.operation_sequence,
+                            args.supplier_id, args.external_reference,
+                            args.authorized_input_quantity, args.quantity_unit,
+                            purchase_order_line_id=args.purchase_order_line_id,
+                            source=args.source,
+                        )
+                    elif args.command == "record-outsourced-processing-event":
+                        result = record_operation_execution_event(
+                            session, args.run, args.order, args.operation_sequence,
+                            args.event_type, args.effective_at, args.idempotency_key,
+                            quantity=args.quantity,
+                            source=args.source,
+                            source_reference=args.source_reference,
+                            reason=args.reason,
+                            outsourced_job_reference=args.outsourced_job_reference,
+                            reverses_event_id=args.reverses_event_id,
+                        )
+                    elif args.command == "record-operation-quality-disposition":
+                        result = record_operation_execution_event(
+                            session, args.run, args.order, args.operation_sequence,
+                            "quality_disposition", args.effective_at,
+                            args.idempotency_key, quantity=args.quantity,
+                            quality_disposition=args.disposition,
+                            source=args.source,
+                            source_reference=args.source_reference,
+                            outsourced_job_reference=args.outsourced_job_reference,
+                        )
+                    elif args.command == "production-operation-execution-report":
+                        result = production_operation_execution_report(
+                            session, args.run, args.as_of,
+                        )
                     elif args.command in {
                         "production-order-report", "batch-material-requirements",
                         "blocked-production-orders", "production-material-reservations",
